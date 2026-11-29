@@ -1370,14 +1370,40 @@ def test_a_session_in_a_worktree_stays_there_when_the_flag_is_not_sent_again(
 
 
 @needs_git
-def test_a_worktree_of_another_repository_is_not_taken(tmp_path, monkeypatch, isolated_git):
+def test_a_worktree_of_another_repository_is_refused(tmp_path, monkeypatch, isolated_git):
     first = _repository(tmp_path / "first")
     second = _repository(tmp_path / "second")
     _sessions_in(monkeypatch, tmp_path / "sessions")
     external_harness_helpers._external_workspace(_worktree_adapter(first), "s1")
 
+    # The session is not moved into the other project's shared checkout.
     adapter = SimpleNamespace(_project_dir=str(second))
-    assert external_harness_helpers._external_workspace(adapter, "s1") == second.resolve()
+    with pytest.raises(ValueError, match="worktree of another repository"):
+        external_harness_helpers._external_workspace(adapter, "s1")
+
+
+@needs_git
+def test_a_session_of_a_project_that_is_itself_a_worktree_stays_in_its_worktree(
+    tmp_path, monkeypatch, isolated_git
+):
+    main = _repository(tmp_path / "main")
+    project = tmp_path / "project"
+    _git(main, "worktree", "add", "--detach", str(project), "HEAD")
+    assert (project / ".git").is_file()
+    sessions = tmp_path / "sessions"
+    _sessions_in(monkeypatch, sessions)
+    folder = external_harness_helpers._external_workspace(_worktree_adapter(project), "s1")
+    assert folder == (sessions / "s1").resolve()
+    monkeypatch.setattr(
+        external_harness_helpers, "get_session_metadata",
+        lambda session_id, **_kwargs: {"project_dir": str(project)},
+    )
+
+    restarted = SimpleNamespace(_project_dir="")
+    external_harness_helpers._bind_external_workspace(restarted, {"project_dir": str(project)})
+
+    assert external_harness_helpers._external_workspace(restarted, "s1") == folder
+    assert external_harness_helpers._session_workspace("s1") == folder
 
 
 @needs_git

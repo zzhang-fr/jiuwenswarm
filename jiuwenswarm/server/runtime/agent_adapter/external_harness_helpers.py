@@ -1193,18 +1193,18 @@ def _discard_worktree(project: Path, folder: Path) -> None:
             logger.warning("External Harness worktree cleanup failed: %s", error)
 
 
-def _existing_session_worktree(project: Path, session_id: str) -> Path | None:
-    """The session's worktree of ``project`` if one was made, read without running git.
+def _git_common_dir(folder: Path) -> Path | None:
+    """The shared Git directory of the repository ``folder`` is a checkout of, read from files.
 
-    The worktree is the session's own workspace folder, so it is the record that
-    the session works in a worktree: a later start or a copy of the session finds
-    it even when the request does not ask for ``project_worktree`` again. Its
-    ``.git`` file names the repository it belongs to; a folder of another
-    repository, or one that is no worktree, is not taken.
+    A main checkout's ``.git`` is that directory. A linked worktree's ``.git``
+    is a file naming its own Git directory, whose ``commondir`` file names the
+    shared one. None when ``folder`` is no checkout.
     """
-    folder = get_default_project_session_workspace_dir(session_id).resolve(strict=False)
+    dotgit = folder / ".git"
     try:
-        pointer = (folder / ".git").read_text(encoding="utf-8").strip()
+        if dotgit.is_dir():
+            return dotgit.resolve(strict=False)
+        pointer = dotgit.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeDecodeError):
         return None
     if not pointer.startswith("gitdir:"):
@@ -1212,9 +1212,37 @@ def _existing_session_worktree(project: Path, session_id: str) -> Path | None:
     gitdir = Path(pointer[len("gitdir:"):].strip())
     if not gitdir.is_absolute():
         gitdir = folder / gitdir
-    worktrees = (project / ".git" / "worktrees").resolve(strict=False)
-    if gitdir.resolve(strict=False).parent != worktrees:
+    try:
+        common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return gitdir.resolve(strict=False)
+    shared = Path(common)
+    return (shared if shared.is_absolute() else gitdir / shared).resolve(strict=False)
+
+
+def _existing_session_worktree(project: Path, session_id: str) -> Path | None:
+    """The session's worktree of ``project`` if one was made, read without running git.
+
+    The worktree is the session's own workspace folder, so it is the record that
+    the session works in a worktree: a later start or a copy of the session finds
+    it even when the request does not ask for ``project_worktree`` again. It
+    belongs to ``project`` when both share one Git directory, also when the
+    project is itself a linked worktree. None when the folder holds no worktree.
+
+    Raises:
+        ValueError: The folder holds a worktree of another repository; the
+            session is not moved to the project's shared checkout.
+    """
+    folder = get_default_project_session_workspace_dir(session_id).resolve(strict=False)
+    if not (folder / ".git").is_file():
         return None
+    shared = _git_common_dir(folder)
+    if shared is None:
+        return None
+    if shared != _git_common_dir(project):
+        raise ValueError(
+            f"the session folder {folder} holds a worktree of another repository than {project}"
+        )
     return folder
 
 

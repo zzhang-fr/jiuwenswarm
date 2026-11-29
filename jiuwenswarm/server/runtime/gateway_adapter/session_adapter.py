@@ -53,6 +53,7 @@ from jiuwenswarm.server.runtime.session.session_metadata import (
     set_session_pinned,
 )
 from jiuwenswarm.server.runtime.session.session_rename import apply_session_rename
+from jiuwenswarm.server.runtime.session.session_worktree import add_session_worktree
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +332,7 @@ class SessionAdapter(GatewayAdapter):
                 request, "session not found", code="NOT_FOUND"
             )
         payload = dict(meta)
+        add_session_worktree(sid, payload)
         # Enterprise HTTP refresh rebuilds pause UI from this flag. Gateway may
         # overwrite is_processing from its busy map but must leave is_paused.
         # Prefer durable metadata.is_paused (survives Runner pool teardown);

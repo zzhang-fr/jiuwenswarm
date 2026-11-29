@@ -65,10 +65,10 @@ const ACTIONS: Record<string, ActionRule> = {
     params: p => keysOf(p) === 'url' && typeof p.url === 'string' && p.url.length <= 4096 && /^https:\/\//i.test(p.url),
     personal: false,
   },
-  // Opens a file of a session's folder in the person's code editor at a line, or shows it in the file manager. The
-  // session is the one the host shows the frame for, never one the plugin picks: a request that names another
-  // session, or comes from a frame shown for no session, is refused. The folder is the session's own (`project_dir`
-  // of Swarm's session record), never one the plugin names.
+  // Opens a file of a session's folder in the person's code editor at a line, or shows it in the file manager; a
+  // folder opens in the file manager. The session is the one the host shows the frame for, never one the plugin
+  // picks: a request that names another session, or comes from a frame shown for no session, is refused. The folder
+  // is the session's own, read from Swarm's session record (`sessionFolderOf`), never one the plugin names.
   openFile: {
     granted: grants => grants.sessionFiles === true,
     params: p => keysOf(p) === 'line,path,reveal,sessionId'
@@ -103,6 +103,19 @@ const ACTIONS: Record<string, ActionRule> = {
     personal: false,
   },
 };
+
+/**
+ * The folder a session's files are in, from its `session.get_metadata` record: the session's own worktree of its
+ * project (`worktree_dir`) when it works in one, else the project (`project_dir`); null when it has neither.
+ */
+export function sessionFolderOf(metadata: unknown): string | null {
+  if (!isRecord(metadata)) return null;
+  for (const key of ['worktree_dir', 'project_dir']) {
+    const value = metadata[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return null;
+}
 
 /** The actions the grants allow, in a stable order. */
 export function grantedActions(grants: PluginDesktopGrants): string[] {

@@ -2055,6 +2055,14 @@ def get_default_project_workspace_dir() -> Path:
     return get_agent_workspace_dir() / "projects"
 
 
+def default_project_session_workspace_path(session_id: str | None = None) -> Path:
+    """The path of :func:`get_default_project_session_workspace_dir`, without creating it."""
+    base = get_default_project_workspace_dir()
+    raw_session = str(session_id or "").strip()
+    safe_session = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_session).strip("._-")
+    return base / safe_session if safe_session else base
+
+
 def get_default_project_session_workspace_dir(session_id: str | None = None) -> Path:
     """Get the no-project task workspace for a single conversation session.
 
@@ -2065,16 +2073,7 @@ def get_default_project_session_workspace_dir(session_id: str | None = None) -> 
     workspace. If it is missing during early adapter initialization, the shared
     projects root is returned so no throwaway session directory is created.
     """
-    base = get_default_project_workspace_dir()
-    raw_session = str(session_id or "").strip()
-    if not raw_session:
-        base.mkdir(parents=True, exist_ok=True)
-        return base
-    safe_session = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_session).strip("._-")
-    if not safe_session:
-        base.mkdir(parents=True, exist_ok=True)
-        return base
-    workspace = base / safe_session
+    workspace = default_project_session_workspace_path(session_id)
     workspace.mkdir(parents=True, exist_ok=True)
     return workspace
 

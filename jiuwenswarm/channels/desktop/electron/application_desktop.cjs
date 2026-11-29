@@ -13,7 +13,7 @@ const PLUGIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 const MAX_URL = 4096;
 const MAX_PATH = 4096;
 // Code editors whose address opens a file at a line, in order of preference. A file is never handed to openPath,
-// which could run it.
+// which could run it; only a folder is, which opens in the file manager.
 const EDITORS = ['cursor', 'vscode', 'zed'];
 const MAX_COMMAND = 8192;
 const MAX_COMMANDS_PER_FRAME = 4;
@@ -295,6 +295,11 @@ function createApplicationDesktop({
       if (!found) throw new Error('FILE_NOT_IN_SESSION_FOLDER');
       if (params.reveal) {
         shell.showItemInFolder(found.real);
+        return { opened: 'folder' };
+      }
+      if (found.stat.isDirectory()) {
+        const failure = await shell.openPath(found.real);
+        if (failure) throw new Error('FOLDER_NOT_OPENED');
         return { opened: 'folder' };
       }
       if (!found.stat.isFile()) throw new Error('NOT_A_FILE');

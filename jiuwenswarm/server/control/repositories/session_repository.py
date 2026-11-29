@@ -29,6 +29,7 @@ from jiuwenswarm.server.runtime.session.session_metadata import (
     get_session_metadata,
     set_session_pinned,
 )
+from jiuwenswarm.server.runtime.session.session_worktree import add_session_worktree
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,7 @@ def _load_metadata(request: AgentRequest) -> AgentResponse:
     if not meta:
         return build_error_response(request, "session not found", code="NOT_FOUND")
     payload = dict(meta)
+    add_session_worktree(sid, payload)
     # Front control path is sync: only durable metadata.is_paused.
     # Live Runner PAUSED OR stays on async session_adapter._handle_get_metadata.
     payload["is_paused"] = meta.get("is_paused") is True

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  PLUGIN_DESKTOP_PROTOCOL, createPluginDesktopRelay, grantedActions, parsePluginDesktopRequest,
+  PLUGIN_DESKTOP_PROTOCOL, createPluginDesktopRelay, grantedActions, parsePluginDesktopRequest, sessionFolderOf,
 } from '../node_modules/.cache/plugin-desktop/pluginDesktop.mjs';
 
 const request = (id, action, params) => ({ protocol: PLUGIN_DESKTOP_PROTOCOL, version: 1, type: 'request', id, action, params });
@@ -130,4 +130,13 @@ test('commands: the person starts one, cancel needs no input, and only this fram
   relay.dispose();
   fire({ frameKey: 'plugin:page:k1', event: { type: 'command', commandId: 'c1-x', event: 'exited', exitCode: 0, signal: null } });
   assert.equal(posted.at(-1).event, 'output', 'no event after dispose');
+});
+
+test('a session that works in a worktree of its project has its files in the worktree', () => {
+  assert.equal(sessionFolderOf({ project_dir: '/work/project', worktree_dir: '/data/projects/s-1' }), '/data/projects/s-1');
+  assert.equal(sessionFolderOf({ project_dir: ' /work/project ', worktree_dir: '' }), '/work/project');
+  assert.equal(sessionFolderOf({ project_dir: '/work/project', worktree_dir: 7 }), '/work/project');
+  assert.equal(sessionFolderOf({ project_dir: '  ' }), null);
+  assert.equal(sessionFolderOf({}), null);
+  assert.equal(sessionFolderOf(null), null);
 });

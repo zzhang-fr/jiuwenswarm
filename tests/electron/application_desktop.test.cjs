@@ -18,6 +18,7 @@ function memoryTrust() {
 
 function fixture({
   answer = 1, checked = false, editors = ['vscode'], pick = null, linkTrust = memoryTrust(), messageBox = null,
+  openPathFails = false,
 } = {}) {
   const spawned = [];
   const spawn = (...args) => { spawned.push(args); return childProcess.spawn(...args); };
@@ -25,12 +26,17 @@ function fixture({
   const opened = [];
   const asked = [];
   const revealed = [];
+  const folders = [];
   const sent = [];
   const dialogs = [];
   const owner = { isDestroyed: () => false, webContents: { mainFrame: {}, send: (channel, value) => sent.push({ channel, value }) } };
   const controller = createApplicationDesktop({
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler), removeHandler: channel => handlers.delete(channel) },
-    shell: { openExternal: async url => { opened.push(url); }, showItemInFolder: file => { revealed.push(file); } },
+    shell: {
+      openExternal: async url => { opened.push(url); },
+      showItemInFolder: file => { revealed.push(file); },
+      openPath: async target => { folders.push(target); return openPathFails ? 'no handler' : ''; },
+    },
     app: { getApplicationNameForProtocol: protocol => (editors.includes(protocol.replace('://', '')) ? 'Editor' : '') },
     dialog: {
       showMessageBox: async (_window, options) => {
@@ -45,7 +51,7 @@ function fixture({
   });
   const trusted = { sender: owner.webContents, senderFrame: owner.webContents.mainFrame };
   const call = (name, ...args) => handlers.get(`desktop:plugin:${name}`)(trusted, ...args);
-  return { handlers, call, owner, opened, asked, revealed, sent, dialogs, controller, linkTrust, spawned };
+  return { handlers, call, owner, opened, asked, revealed, folders, sent, dialogs, controller, linkTrust, spawned };
 }
 
 const LINKS = { externalLinks: ['https://sign-in.example.com'] };
@@ -211,12 +217,27 @@ test('a file of the session folder opens in the code editor at its line, or show
   assert.deepEqual(revealed, [path.join(folder, 'src', 'calc.py')]);
 });
 
-test('a file outside the folder, a folder, no editor or an undeclared grant is refused', async () => {
+test('a folder of the session opens in the file manager, and a file never goes to openPath', async () => {
   const { folder } = sessionFolder();
-  const { call, opened } = fixture({ editors: [] });
+  const { call, opened, folders } = fixture({ editors: [] });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src')), { opened: 'folder' });
+  assert.deepEqual(await call('request', 'f1', file(folder, '.')), { opened: 'folder' });
+  assert.deepEqual(folders, [path.join(folder, 'src'), folder]);
+  await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py')), /NO_CODE_EDITOR/);
+  assert.deepEqual(folders, [path.join(folder, 'src'), folder]);
+  assert.equal(opened.length, 0);
+  const failing = fixture({ openPathFails: true });
+  await failing.call('attach', 'f1', 'example-plugin', FILES);
+  await assert.rejects(failing.call('request', 'f1', file(folder, 'src')), /FOLDER_NOT_OPENED/);
+});
+
+test('a file outside the folder, no editor or an undeclared grant is refused', async () => {
+  const { folder } = sessionFolder();
+  const { call, opened, folders } = fixture({ editors: [] });
   await call('attach', 'f1', 'example-plugin', FILES);
   await assert.rejects(call('request', 'f1', file(folder, '../notes.txt')), /FILE_NOT_IN_SESSION_FOLDER/);
-  await assert.rejects(call('request', 'f1', file(folder, 'src')), /NOT_A_FILE/);
+  await assert.rejects(call('request', 'f1', file(folder, '..')), /FILE_NOT_IN_SESSION_FOLDER/);
   await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py')), /NO_CODE_EDITOR/);
   await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py', 0)), /SCHEMA_ERROR/);
   await assert.rejects(call('request', 'f1', { action: 'openFile', params: { folder, path: 'src/calc.py', line: 1 } }), /SCHEMA_ERROR/);
@@ -224,6 +245,7 @@ test('a file outside the folder, a folder, no editor or an undeclared grant is r
   await assert.rejects(call('request', 'f2', file(folder, 'src/calc.py')), /ACTION_NOT_DECLARED/);
   assert.throws(() => call('attach', 'f3', 'example-plugin', { sessionFiles: 'yes' }), /grant/);
   assert.equal(opened.length, 0);
+  assert.equal(folders.length, 0);
 });
 
 const posix = { skip: process.platform === 'win32' ? 'POSIX shell' : false };

@@ -1814,20 +1814,6 @@ async def test_permission_resume_stays_inside_one_natural_task(
     assert {row["task_id"] for row in rows} == {"natural-1"}
 
 
-def _agent_core_awaits_on_unregister() -> bool:
-    from openjiuwen.core.single_agent.rail.base import AgentRail
-
-    return hasattr(AgentRail, "on_unregister")
-
-
-@pytest.mark.xfail(
-    not _agent_core_awaits_on_unregister(),
-    reason=(
-        "the installed agent-core does not await AgentRail.on_unregister in "
-        "DeepAgent.unregister_rail (https://github.com/zzhang-fr/agent-core/pull/4)"
-    ),
-    strict=True,
-)
 @pytest.mark.asyncio
 async def test_deep_agent_unregister_rail_clears_the_memory_attachment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

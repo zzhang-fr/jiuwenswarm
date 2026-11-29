@@ -150,11 +150,6 @@ _ERROR_TEXT: dict[str, tuple[str, str]] = {
         "任务正在进行中，请先取消后再发送新消息",
         "A task is still running; cancel it before sending a new message",
     ),
-    "rail_hooks_unavailable": (
-        "该三方专家的模型端点配置会覆盖 CLI settings，无法为已启用的 Rail 扩展安装工具调用钩子",
-        "This external expert's model endpoint settings replace the CLI settings, "
-        "so the tool-call hooks of the enabled rail extensions cannot be installed",
-    ),
     "turn_refused": (
         "本轮已被 Rail 扩展拒绝",
         "The turn was refused by a rail extension",
@@ -1763,13 +1758,11 @@ async def _install_rail_hooks(
 ) -> dict[str, Any]:
     """Give the CLI the hooks that raise the rail extensions' tool-call hooks."""
     from jiuwenswarm.server.runtime.agent_adapter.external_harness_rails import (
-        settings_survive,
         tool_hook_limits,
     )
 
-    if provider_name == "claudecode" and not settings_survive(config):
-        # Without the hooks every tool call would run unseen by the rails.
-        raise ValueError(_error_text("rail_hooks_unavailable"))
+    # The Claude Code provider merges a model endpoint into these settings, so
+    # an expert with its own endpoint keeps the hooks too.
     cli_agent = _PROVIDER_TO_CLI_AGENT.get(provider_name, "")
     hook_timeout_s, hook_answer_s = tool_hook_limits(_host_cli_agent_entry(cli_agent))
     rails.bind_session(

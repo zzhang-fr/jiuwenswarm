@@ -11,7 +11,7 @@ ARG AGENT_PROTOCOL_REPOS=https://gitcode.com/openJiuwen/agent-protocol.git
 # 与 pyproject / gateway 对齐：openjiuwen-e2a@10ad4a2（含 MULTIMODAL_*）；旧 subdirectory=e2a 会构建失败。
 ARG AGENT_PROTOCOL_COMMIT=10ad4a2eeff11e0600c06a8235a797c5dd9f0a38
 ARG AGENT_GATEWAY_REPOS=https://github.com/zzhang-fr/agent-gateway.git
-ARG AGENT_GATEWAY_BRANCH=e8dc0f04e5d8ec389ed19214c651b4dfbdc52f13
+ARG AGENT_GATEWAY_BRANCH=68afe08fe11b444990107d108b5fcfb63d4c21c7
 ARG PIP_EXTRA_ARGS="-i https://mirrors.aliyun.com/pypi/simple/"
 
 # 业务用户 app(1000)

@@ -65,6 +65,8 @@ export interface JiuwenElectronDesktopApi {
   readonly presentation?: import('../features/webui/presentation/protocol').PresentationNativeApi;
   /** Native pages beside an application plugin's frame (applicationPlugins/pluginPages.ts). */
   readonly pages?: import('../applicationPlugins/pluginPages').PluginPagesNativeApi;
+  /** Desktop actions an application plugin's frame asks for (applicationPlugins/pluginDesktop.ts). */
+  readonly pluginDesktop?: import('../applicationPlugins/pluginDesktop').PluginDesktopNativeApi;
   /** One identifier per application start, shared by its windows (Gateway S_09). */
   readonly launchId?: string;
   readonly apiBase?: string;

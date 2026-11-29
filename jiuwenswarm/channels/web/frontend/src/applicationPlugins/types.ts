@@ -18,6 +18,8 @@ export interface ApplicationPluginContribution {
   entry_url?: string;
   /** Origins whose pages the plugin may open beside its frame in the desktop app (`scheme://host[:port]`). */
   desktop_pages?: string[];
+  /** Https origins whose addresses the plugin hands to the system browser without asking (`https://host[:port]`). */
+  external_links?: string[];
   position: number;
 }
 

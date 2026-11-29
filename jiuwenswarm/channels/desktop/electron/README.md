@@ -151,6 +151,32 @@ The protocol passes nothing of `jiuwenDesktop` to the plugin page.
 Regression checks: `npm run test:application-pages` from this directory and
 `npm run test:plugin-pages` from the frontend directory.
 
+## Application plugin desktop actions
+
+An application plugin's iframe page can ask the desktop app for actions a person
+starts in the page. The page speaks the closed postMessage protocol
+`workswarm.desktop`, version 1 (`src/applicationPlugins/pluginDesktop.ts` of the
+web front end):
+
+- the page posts `{protocol, version, type: "ready"}`; the host answers
+  `{type: "ready", actions}` with the actions the plugin's manifest grants;
+- a request is `{protocol, version, type: "request", id, action, params}`; the
+  host answers `{type: "result", id, ok, value | error}`.
+
+| Action | Params | Manifest grant | What the host does |
+| --- | --- | --- | --- |
+| `openExternal` | `{url}` | `external_links`: `https://host[:port]` origins | hands an `https` address to the system browser: a declared origin at once, any other once the person agrees in a dialog that names the address and the plugin; answers `{opened}` |
+
+The renderer that drew the frame accepts a message only from that frame, only
+for a granted action, and only while the person's own input in the frame is
+active (transient user activation), and calls `application_desktop.cjs` through
+`jiuwenDesktop.pluginDesktop`. The main process accepts those calls only from the
+main window's main frame and checks each request again. The protocol passes
+nothing of `jiuwenDesktop` to the plugin page.
+
+Regression checks: `npm run test:application-desktop` from this directory and
+`npm run test:plugin-desktop` from the frontend directory.
+
 ## Browser-agent boundary
 
 Electron enables a loopback-only CDP endpoint on a launcher-selected ephemeral

@@ -51,6 +51,12 @@ const desktopApi = Object.freeze({
       return () => ipcRenderer.removeListener('desktop:pages:event', listener);
     },
   }),
+  // Desktop actions an application plugin's frame asks for; the renderer relays the frame's requests.
+  pluginDesktop: Object.freeze({
+    attach: (frameKey, pluginId, grants) => invoke('desktop:plugin:attach', frameKey, pluginId, grants),
+    request: (frameKey, request) => invoke('desktop:plugin:request', frameKey, request),
+    detach: frameKey => invoke('desktop:plugin:detach', frameKey),
+  }),
   launchId,
   apiBase: frontendOnly ? 'http://127.0.0.1:19000' : '',
   wsBase: frontendOnly ? 'ws://127.0.0.1:19000' : '',

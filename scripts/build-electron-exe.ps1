@@ -797,6 +797,7 @@ Copy-Item -Path (Join-Path $DesktopDir "media_device_permissions.cjs") -Destinat
 Copy-Item -Path (Join-Path $DesktopDir "preload.cjs") -Destination $AppDir -Force
 Copy-Item -Path (Join-Path $DesktopDir "application_presentation.cjs") -Destination $AppDir -Force
 Copy-Item -Path (Join-Path $DesktopDir "application_pages.cjs") -Destination $AppDir -Force
+Copy-Item -Path (Join-Path $DesktopDir "application_desktop.cjs") -Destination $AppDir -Force
 Copy-Item -Path (Join-Path $DesktopDir "application_transition.cjs") -Destination $AppDir -Force
 Copy-Item -Path (Join-Path $DesktopDir "presentation_preload.cjs") -Destination $AppDir -Force
 Copy-Item -Path (Join-Path $DesktopDir "target_mcp_wrapper.cjs") -Destination $AppDir -Force
@@ -909,6 +910,7 @@ $RequiredFiles = @(
     (Join-Path $AppDir "preload.cjs"),
     (Join-Path $AppDir "application_presentation.cjs"),
     (Join-Path $AppDir "application_pages.cjs"),
+    (Join-Path $AppDir "application_desktop.cjs"),
     (Join-Path $AppDir "application_transition.cjs"),
     (Join-Path $AppDir "presentation_preload.cjs"),
     (Join-Path $AppDir "dist\index.html"),

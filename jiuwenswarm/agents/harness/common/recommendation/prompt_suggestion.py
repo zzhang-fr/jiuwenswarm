@@ -263,6 +263,9 @@ class _MainCall:
         # request beyond the suggestion's iteration limit and outside its usage record.
         outcome = await _RAILED_CALL.send(ctx, self, _rail_max_attempts=1)
         if not isinstance(outcome, _Sent):
+            if ctx.exception is not None:
+                # An on_model_exception rail ended a request the model was sent: a failed attempt.
+                raise ctx.exception
             # A before_model_call rail finished the call; nothing was sent.
             raise SuggestionFinishedByRail()
         # An after_model_call rail may have replaced the answer; the suggestion reads what the rails left.

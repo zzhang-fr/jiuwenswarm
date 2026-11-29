@@ -441,6 +441,35 @@ async def test_a_rails_retry_of_the_suggestions_call_is_not_made(product, monkey
     assert _outcomes(product.store) == [("failed", "ConnectionError")]
 
 
+class _FinishingOnErrorRail(AgentRail):
+    """A rail that ends a failed model call instead of letting it raise."""
+
+    async def on_model_exception(self, ctx: AgentCallbackContext) -> None:
+        ctx.request_force_finish({})
+
+
+async def test_a_rail_that_ends_a_failed_suggestion_call_leaves_it_a_failed_attempt(product, monkeypatch) -> None:
+    async def _unavailable() -> Any:
+        raise ConnectionError("the model server is busy")
+
+    client = _ModelClient(
+        AssistantMessage(content="说明已经译成英文。", usage_metadata=_usage(3000, 2600, 120)),
+        _unavailable,
+    )
+    agent = await _agent(client, monkeypatch)
+    await agent.register_rail(_FinishingOnErrorRail())
+    facade = _facade(_Host(agent))
+
+    await _turn(facade, "req-1", "把这段说明译成英文")
+    await _settled()
+
+    assert len(client.requests) == 2
+    [generation] = _generations(product.store)
+    # The request was sent and got no receipt: failed, not suppressed before sending.
+    assert (generation["outcome"], generation["reason"]) == ("failed", "ConnectionError")
+    assert generation["missing_provider_receipts"] == 1
+
+
 class _AnswerRewritingRail(AgentRail):
     """A rail that replaces the suggestion's answer after the model gave it."""
 

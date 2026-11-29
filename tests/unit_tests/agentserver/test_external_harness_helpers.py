@@ -1581,3 +1581,39 @@ async def test_ensure_external_harness_finds_the_workspace_off_the_event_loop(
     assert await external_harness_helpers._ensure_external_harness(adapter, request) is io
     assert threads and threads[0] != loop_thread
     assert start.await_args.kwargs["cwd"] == tmp_path
+
+
+@needs_git
+def test_project_worktree_with_a_branch_name_checks_the_branch_out(tmp_path, monkeypatch, isolated_git):
+    project = _repository(tmp_path / "repo")
+    own_branch = _git(project, "branch", "--show-current")
+    sessions = tmp_path / "sessions"
+    _sessions_in(monkeypatch, sessions)
+    adapter = SimpleNamespace(_project_dir=str(project))
+    external_harness_helpers._bind_external_workspace(adapter, {"project_worktree": "work/fix-1"})
+    folder = external_harness_helpers._external_workspace(adapter, "s1")
+    assert folder == (sessions / "s1").resolve()
+    assert _git(folder, "branch", "--show-current") == "work/fix-1"
+    assert _git(project, "rev-parse", "work/fix-1") == _git(project, "rev-parse", "HEAD")
+    assert _git(project, "branch", "--show-current") == own_branch
+    assert _git(project, "status", "--porcelain") == ""
+    # A later start finds the worktree on its branch.
+    again = SimpleNamespace(_project_dir=str(project))
+    external_harness_helpers._bind_external_workspace(again, {"project_worktree": "work/fix-1"})
+    assert external_harness_helpers._external_workspace(again, "s1") == folder
+    # A branch the project has already is checked out as it is.
+    _git(project, "branch", "kept")
+    other = SimpleNamespace(_project_dir=str(project))
+    external_harness_helpers._bind_external_workspace(other, {"project_worktree": "kept"})
+    assert _git(external_harness_helpers._external_workspace(other, "s2"), "branch", "--show-current") == "kept"
+
+
+@needs_git
+def test_project_worktree_refuses_a_name_that_is_no_branch(tmp_path, monkeypatch, isolated_git):
+    project = _repository(tmp_path / "repo")
+    _sessions_in(monkeypatch, tmp_path / "sessions")
+    adapter = SimpleNamespace(_project_dir=str(project))
+    external_harness_helpers._bind_external_workspace(adapter, {"project_worktree": "bad..name"})
+    with pytest.raises(ValueError, match="not a valid branch name"):
+        external_harness_helpers._external_workspace(adapter, "s1")
+    assert not (tmp_path / "sessions" / "s1").exists()

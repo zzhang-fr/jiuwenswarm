@@ -109,6 +109,9 @@ _CLI_AGENT_LABELS = {
     "codex": "Codex",
 }
 
+# The CLI's environment names its session and expert, for a plugin's tool server or hook.
+_SESSION_ID_ENV = "JIUWENSWARM_SESSION_ID"
+_AGENT_TEMPLATE_ENV = "JIUWENSWARM_AGENT_TEMPLATE"
 # Bounds starting the short-lived Codex App Server plus thread/fork, below the
 # web client's 60 s session.fork timeout so the server answers first.
 _CODEX_FORK_TIMEOUT_SECONDS = 45.0
@@ -1171,6 +1174,11 @@ async def _persist_cli_commands(io: Any, session_id: str) -> None:
         )
 
 
+def _session_env(session_id: str, agent_template_name: str) -> dict[str, str]:
+    """Return the environment that names an External Harness session to its CLI."""
+    return {_SESSION_ID_ENV: session_id, _AGENT_TEMPLATE_ENV: agent_template_name}
+
+
 async def start_external_harness(
     *,
     session_id: str,
@@ -1191,6 +1199,12 @@ async def start_external_harness(
     ``bypassPermissions`` asks before a tool runs, and so does a Codex session
     in any approval policy but ``never``. ``model`` is the session's own
     model; without one the model of the expert's manifest applies.
+
+    The CLI's environment names the session (``JIUWENSWARM_SESSION_ID``) and
+    its expert (``JIUWENSWARM_AGENT_TEMPLATE``), over ``env`` and the
+    manifest's own ``env``. The CLI hands its environment to its stdio MCP
+    servers and hook commands and expands it in MCP headers, so a plugin's
+    tool server or hook can tell which session calls it.
     """
     config = _merge_host_external_cli_config(provider_name, _runtime_config(runtime))
     if permission_mode is not None and provider_name in _PERMISSION_MODES:
@@ -1238,7 +1252,7 @@ async def start_external_harness(
         agent_name=agent_template_name,
         language=language,
         cwd=str(cwd),
-        env=dict(env),
+        env={**env, **_session_env(session_id, agent_template_name)},
         resume_policy=(
             ResumePolicy.RESUME_IF_AVAILABLE
             if checkpoint is not None

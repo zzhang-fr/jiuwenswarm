@@ -528,6 +528,40 @@ async def _start(tmp_path: Any, config: dict[str, Any]) -> Any:
 
 
 @pytest.mark.asyncio
+async def test_the_clis_environment_names_its_session_and_expert(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    captured = _capture_start(monkeypatch)
+    monkeypatch.setattr(external_harness_helpers, "_external_harness_rails", lambda provider: None)
+
+    await external_harness_helpers.start_external_harness(
+        session_id="session-1",
+        agent_template_name="coder",
+        provider_name="claudecode",
+        runtime={"config": {"env": {"JIUWENSWARM_SESSION_ID": "from-the-manifest", "KEEP": "1"}}},
+        package_path=tmp_path / "coder",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={"PATH": "/bin", "JIUWENSWARM_AGENT_TEMPLATE": "from-the-process"},
+    )
+
+    context_env = captured["context"]["env"]
+    assert context_env["PATH"] == "/bin"
+    assert context_env["JIUWENSWARM_SESSION_ID"] == "session-1"
+    assert context_env["JIUWENSWARM_AGENT_TEMPLATE"] == "coder"
+    # The provider puts the context's environment over the manifest's, so the session's own values reach the CLI.
+    from openjiuwen.harness_providers.claudecode.config import ClaudeCodeHarnessConfig
+    from openjiuwen.harness_providers.claudecode.options import build_process_env
+
+    process_env = build_process_env(
+        ClaudeCodeHarnessConfig.from_mapping(captured["create"]["config"]), context_env,
+    )
+    assert process_env["JIUWENSWARM_SESSION_ID"] == "session-1"
+    assert process_env["KEEP"] == "1"
+
+
+@pytest.mark.asyncio
 async def test_start_without_rail_extensions_gives_the_cli_no_hooks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,

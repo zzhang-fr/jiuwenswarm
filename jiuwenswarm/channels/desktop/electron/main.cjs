@@ -15,6 +15,7 @@ const { createShareImageExporter } = require('./share_image_export.cjs');
 const { registerDisplayMediaHandler } = require('./display_media_picker.cjs');
 const { registerMediaDevicePermissions } = require('./media_device_permissions.cjs');
 const { createApplicationPresentation } = require('./application_presentation.cjs');
+const { createApplicationPages } = require('./application_pages.cjs');
 const { SHARED_BROWSER_PARTITION, panelIdentity, hasLiveLease, evictionCandidates, createTargetHandler } = require('./browser_panels.cjs');
 const { createBrowserDownloadService } = require('./browser_downloads.cjs');
 const { createDownloadBubbleController } = require('./browser_download_bubble.cjs');
@@ -151,6 +152,7 @@ if (cdpPort > 0) {
 }
 
 let mainWindow = null;
+let applicationPages = null;
 let applicationPresentation = null;
 let tray = null;
 let closePromptPromise = null;
@@ -3279,10 +3281,20 @@ async function createMainWindow() {
     BrowserWindow, ipcMain, screen, getMainWindow: () => mainWindow,
     preload: path.join(__dirname, 'presentation_preload.cjs'),
   });
-  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) applicationPresentation?.close('workspace_navigation');
+  applicationPages = createApplicationPages({
+    WebContentsView, session, ipcMain, getMainWindow: () => mainWindow,
+    onViewAdded: () => downloadBubble?.raise(),
   });
-  mainWindow.webContents.on('render-process-gone', () => applicationPresentation?.close('workspace_renderer_gone'));
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) {
+      applicationPresentation?.close('workspace_navigation');
+      applicationPages?.closeAll('workspace_navigation');
+    }
+  });
+  mainWindow.webContents.on('render-process-gone', () => {
+    applicationPresentation?.close('workspace_renderer_gone');
+    applicationPages?.closeAll('workspace_renderer_gone');
+  });
   registerMediaDevicePermissions({ window: mainWindow, app, dialog, getFrontendUrl: () => currentFrontendUrl });
   registerDisplayMediaHandler({
     session: mainWindow.webContents.session,
@@ -3313,6 +3325,8 @@ async function createMainWindow() {
   mainWindow.on('closed', () => {
     applicationPresentation?.dispose();
     applicationPresentation = null;
+    applicationPages?.dispose();
+    applicationPages = null;
     // 主窗口关闭即应用退出(单窗口):显式回收下载气泡视图,避免依赖退出兜底。
     downloadBubble?.destroy();
     mainWindow = null;

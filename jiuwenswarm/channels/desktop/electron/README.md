@@ -115,6 +115,40 @@ updates, using the supported old client and the signed release artifact.
 Private information-collection agreements and daily-activity integration are
 not included in this public packaging path.
 
+## Application plugin pages
+
+An application plugin's iframe page can open native pages beside itself in the
+main window. The plugin's manifest names the origins it may show in
+`desktop_pages` (`scheme://host` for any port, or `scheme://host:port`). The
+page speaks the closed postMessage protocol `workswarm.pages`, version 1, in the
+shape of the presentation window's protocol (`src/applicationPlugins/pluginPages.ts`
+of the web front end):
+
+- the page posts `{protocol, version, type: "ready"}`; the host answers `ready`
+  once it takes the frame's requests;
+- a request is `{protocol, version, type: "request", id, action, params}` with
+  `action` one of `open {pageId, url}`, `place {pageId, x, y, width, height}`,
+  `show`, `hide`, `navigate {pageId, move: back|forward|reload}`, `capture` and
+  `close`, each `{pageId}` otherwise; the host answers
+  `{type: "result", id, ok, value | error}`;
+- the host reports `{type: "state", pageId, url, title, loading, canGoBack,
+  canGoForward}` after each navigation and `{type: "closed", pageId, reason}`.
+
+The renderer that drew the frame accepts a message only from that frame, maps a
+`place` rectangle from the frame's coordinates into the window's and clips it to
+the frame, and calls `application_pages.cjs` through `jiuwenDesktop.pages`. The
+main process accepts those calls only from the main window's main frame. Each
+page is a sandboxed `WebContentsView` in the plugin's own persistent partition
+`persist:jiuwenswarm-plugin-<id>`, apart from the browser panels' profile, with
+permission requests refused; it shows only addresses within the declared origins
+and navigates only within them. Several pages show at once, the last shown on
+top. A frame's pages close when the frame leaves the page, when a new document
+loads in the frame, when the main window navigates and when its renderer exits.
+The protocol passes nothing of `jiuwenDesktop` to the plugin page.
+
+Regression checks: `npm run test:application-pages` from this directory and
+`npm run test:plugin-pages` from the frontend directory.
+
 ## Browser-agent boundary
 
 Electron enables a loopback-only CDP endpoint on a launcher-selected ephemeral

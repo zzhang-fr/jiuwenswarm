@@ -633,11 +633,71 @@ async def test_a_running_turn_keeps_its_effort(monkeypatch: pytest.MonkeyPatch, 
 
 
 @pytest.mark.asyncio
-async def test_an_effort_that_is_no_word_is_refused(metadata: dict[str, Any]) -> None:
-    del metadata
-    for effort in (3, "very high", "HIGH", "x" * 33):
+async def test_an_effort_the_cli_does_not_take_is_refused(metadata: dict[str, Any]) -> None:
+    for effort in (3, "very high", "HIGH", "bogus", "ultra"):
         with pytest.raises(ValueError, match="effort"):
             await external_harness_helpers._ensure_external_harness(_adapter(), _request(effort=effort))
+    assert "effort" not in metadata["session_runtime_binding"]
+
+
+def test_the_efforts_are_those_of_the_installed_sdks() -> None:
+    import typing
+
+    from claude_agent_sdk.types import EffortLevel
+    from openai_codex.types import ReasoningEffort
+
+    efforts = external_harness_helpers._EFFORTS  # pylint: disable=protected-access
+    assert efforts["claudecode"] == typing.get_args(EffortLevel)
+    assert efforts["codex"] == tuple(effort.value for effort in ReasoningEffort)
+
+
+@pytest.mark.asyncio
+async def test_a_selection_the_cli_refuses_keeps_the_sessions_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    metadata["session_runtime_binding"]["effort"] = "low"
+
+    async def _refuse(_selection: Any) -> None:
+        raise RuntimeError("the App Server refused the selection")
+
+    io = SimpleNamespace(state=HarnessState.IDLE, harness=SimpleNamespace(set_model=_refuse))
+    adapter = _adapter(provider_name="codex", _external_harness_model="", _external_harness_effort="low")
+    adapter._external_harness = io  # pylint: disable=protected-access
+
+    with pytest.raises(RuntimeError):
+        await external_harness_helpers._ensure_external_harness(adapter, _request(effort="high"))
+    assert metadata["session_runtime_binding"]["effort"] == "low"
+    assert adapter._external_harness_effort == "low"  # pylint: disable=protected-access
+
+    # The next harness starts on the effort the session kept, not on the refused one.
+    started: list[dict[str, Any]] = []
+
+    async def _start_harness(**kwargs: Any) -> Any:
+        started.append(kwargs)
+        return SimpleNamespace(state=HarnessState.IDLE)
+
+    monkeypatch.setattr(external_harness_helpers, "start_external_harness", _start_harness)
+    await external_harness_helpers._ensure_external_harness(_adapter(provider_name="codex"), _request())
+    assert started[0]["effort"] == "low"
+
+
+@pytest.mark.asyncio
+async def test_a_harness_that_does_not_start_keeps_the_sessions_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    metadata["session_runtime_binding"]["effort"] = "low"
+    monkeypatch.setattr(
+        external_harness_helpers, "start_external_harness", AsyncMock(side_effect=ValueError("bad configuration")),
+    )
+
+    with pytest.raises(ValueError):
+        await external_harness_helpers._ensure_external_harness(
+            _adapter(provider_name="codex"), _request(effort="high", model="gpt-6-sol"),
+        )
+    assert metadata["session_runtime_binding"]["effort"] == "low"
+    assert "model" not in metadata["session_runtime_binding"]
 
 
 @pytest.mark.asyncio

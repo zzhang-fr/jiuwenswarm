@@ -1383,6 +1383,37 @@ def test_a_worktree_of_another_repository_is_refused(tmp_path, monkeypatch, isol
 
 
 @needs_git
+@pytest.mark.parametrize("layout", ["repository", "linked worktree"])
+def test_a_session_of_a_project_inside_a_checkout_stays_in_its_worktree(
+    tmp_path, monkeypatch, isolated_git, layout
+):
+    main = _repository(tmp_path / "main")
+    (main / "app").mkdir()
+    (main / "app" / "main.py").write_text("x = 1\n", encoding="utf-8")
+    _git(main, "add", "-A")
+    _git(main, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "app")
+    checkout = main
+    if layout == "linked worktree":
+        checkout = tmp_path / "linked"
+        _git(main, "worktree", "add", "--detach", str(checkout), "HEAD")
+    project = checkout / "app"
+    sessions = tmp_path / "sessions"
+    _sessions_in(monkeypatch, sessions)
+
+    folder = external_harness_helpers._external_workspace(_worktree_adapter(project), "s1")
+    assert folder == (sessions / "s1").resolve()
+    monkeypatch.setattr(
+        external_harness_helpers, "get_session_metadata",
+        lambda session_id, **_kwargs: {"project_dir": str(project)},
+    )
+    restarted = SimpleNamespace(_project_dir="")
+    external_harness_helpers._bind_external_workspace(restarted, {"project_dir": str(project)})
+
+    assert external_harness_helpers._external_workspace(restarted, "s1") == folder
+    assert external_harness_helpers._session_workspace("s1") == folder
+
+
+@needs_git
 def test_a_session_of_a_project_that_is_itself_a_worktree_stays_in_its_worktree(
     tmp_path, monkeypatch, isolated_git
 ):

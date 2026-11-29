@@ -1193,6 +1193,19 @@ def _discard_worktree(project: Path, folder: Path) -> None:
             logger.warning("External Harness worktree cleanup failed: %s", error)
 
 
+def _containing_checkout(folder: Path) -> Path:
+    """The checkout that holds ``folder``: the nearest folder upwards with a ``.git``.
+
+    This is how ``git -C folder`` finds its repository, which makes the
+    session's worktree, so a project folder inside a checkout belongs to that
+    checkout. ``folder`` itself when no folder above it has a ``.git``.
+    """
+    for candidate in (folder, *folder.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return folder
+
+
 def _git_common_dir(folder: Path) -> Path | None:
     """The shared Git directory of the repository ``folder`` is a checkout of, read from files.
 
@@ -1227,7 +1240,8 @@ def _existing_session_worktree(project: Path, session_id: str) -> Path | None:
     the session works in a worktree: a later start or a copy of the session finds
     it even when the request does not ask for ``project_worktree`` again. It
     belongs to ``project`` when both share one Git directory, also when the
-    project is itself a linked worktree. None when the folder holds no worktree.
+    project is itself a linked worktree or a folder inside a checkout. None
+    when the folder holds no worktree.
 
     Raises:
         ValueError: The folder holds a worktree of another repository; the
@@ -1239,7 +1253,7 @@ def _existing_session_worktree(project: Path, session_id: str) -> Path | None:
     shared = _git_common_dir(folder)
     if shared is None:
         return None
-    if shared != _git_common_dir(project):
+    if shared != _git_common_dir(_containing_checkout(project)):
         raise ValueError(
             f"the session folder {folder} holds a worktree of another repository than {project}"
         )

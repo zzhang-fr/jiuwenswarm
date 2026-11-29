@@ -86,7 +86,7 @@ wheels = [
 [[package]]
 name = "agent-gateway"
 version = "0.0.1"
-source = { git = "https://github.com/zzhang-fr/agent-gateway.git?rev=46cd10da6458063deeda1b03d070f60d9eb4cc2e#46cd10da6458063deeda1b03d070f60d9eb4cc2e" }
+source = { git = "https://github.com/zzhang-fr/agent-gateway.git?rev=e8dc0f04e5d8ec389ed19214c651b4dfbdc52f13#e8dc0f04e5d8ec389ed19214c651b4dfbdc52f13" }
 dependencies = [
     { name = "aiohttp" },
     { name = "aiosqlite" },
@@ -7636,7 +7636,7 @@ requires-dist = [
     { name = "a2ui-agent-sdk", specifier = "==0.2.1" },
     { name = "a2ui-agent-sdk", marker = "extra == 'harmony'", specifier = "==0.2.1" },
     { name = "a4p", specifier = "==0.1.0" },
-    { name = "agent-gateway", git = "https://github.com/zzhang-fr/agent-gateway.git?rev=46cd10da6458063deeda1b03d070f60d9eb4cc2e" },
+    { name = "agent-gateway", git = "https://github.com/zzhang-fr/agent-gateway.git?rev=e8dc0f04e5d8ec389ed19214c651b4dfbdc52f13" },
     { name = "aiosqlite", specifier = ">=0.22.1,<0.23" },
     { name = "aiosqlite", marker = "extra == 'harmony'", specifier = ">=0.22.1" },
     { name = "anthropic", specifier = ">=0.40.0,<1.0.0" },

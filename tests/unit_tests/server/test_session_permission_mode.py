@@ -59,9 +59,9 @@ async def test_the_mode_goes_to_the_adapter_that_runs_the_session(monkeypatch: p
     )
     calls: list[tuple[Any, str, str]] = []
 
-    async def _set(adapter: Any, session_id: str, mode: str) -> bool:
+    async def _set(adapter: Any, session_id: str, mode: str) -> str:
         calls.append((adapter, session_id, mode))
-        return True
+        return "applied"
 
     monkeypatch.setattr(external_harness_helpers, "set_external_harness_permission_mode", _set)
     server = _server({"web": {"other": other, "owner": owner}})
@@ -69,7 +69,7 @@ async def test_the_mode_goes_to_the_adapter_that_runs_the_session(monkeypatch: p
     resp = await _call_handler(server, _request({"session_id": "s1", "permission_mode": "auto"}))
 
     assert resp.ok is True
-    assert resp.payload == {"session_id": "s1", "permission_mode": "auto", "applied": True}
+    assert resp.payload == {"session_id": "s1", "permission_mode": "auto", "applied": True, "status": "applied"}
     assert calls == [(session_adapter, "s1", "auto")]
 
 

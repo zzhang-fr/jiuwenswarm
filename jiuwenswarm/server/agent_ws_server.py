@@ -4528,8 +4528,9 @@ class AgentWebSocketServer:
         The mode is kept with the session's binding for its later turns, and
         a running CLI of the session is given it at once, while a turn runs
         too (``set_external_harness_permission_mode``): a plan whose approval
-        waits then continues in the mode the person chose. The answer says
-        whether the running CLI took it (``applied``).
+        waits then continues in the mode the person chose. The answer's
+        ``status`` says what came of it (``applied``, ``next_turn``, ``pending``
+        or ``refused``), and ``applied`` whether the running CLI took it now.
         """
         from jiuwenswarm.server.runtime.agent_adapter.external_harness_helpers import (
             set_external_harness_permission_mode,
@@ -4551,12 +4552,15 @@ class AgentWebSocketServer:
                         break
                 if adapter is not None:
                     break
-            applied = await set_external_harness_permission_mode(adapter, sid, mode)
+            status = await set_external_harness_permission_mode(adapter, sid, mode)
             resp = AgentResponse(
                 request_id=request.request_id,
                 channel_id=request.channel_id,
                 ok=True,
-                payload={"session_id": sid, "permission_mode": mode, "applied": applied},
+                payload={
+                    "session_id": sid, "permission_mode": mode,
+                    "applied": status == "applied", "status": status,
+                },
                 metadata=request.metadata,
             )
         except ValueError as exc:

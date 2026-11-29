@@ -583,13 +583,37 @@ async def test_a_mode_set_during_a_turn_reaches_the_running_cli_at_once(
     adapter = _adapter(_external_harness_permission_mode="plan")
     adapter._external_harness = io  # pylint: disable=protected-access
 
-    applied = await external_harness_helpers.set_external_harness_permission_mode(adapter, "session-1", "auto")
+    status = await external_harness_helpers.set_external_harness_permission_mode(adapter, "session-1", "auto")
 
-    assert applied is True
+    assert status == "applied"
     client.set_permission_mode.assert_awaited_once_with("auto")
     assert adapter._external_harness_permission_mode == "auto"  # pylint: disable=protected-access
     assert metadata["session_runtime_binding"]["permission_mode"] == "auto"
     rails.set_permission_mode.assert_called_once_with("session-1", "auto")
+
+
+@pytest.mark.asyncio
+async def test_a_mode_the_running_cli_refuses_is_reported_and_not_taken_as_its_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    client = SimpleNamespace(set_permission_mode=AsyncMock(side_effect=RuntimeError("auto needs another model")))
+    io = SimpleNamespace(state=HarnessState.RUNNING, _harness=SimpleNamespace(_client=client))
+    rails = SimpleNamespace(set_permission_mode=MagicMock())
+    monkeypatch.setattr(external_harness_helpers, "_external_harness_rails", lambda provider_name: rails)
+    adapter = _adapter(_external_harness_permission_mode="plan")
+    adapter._external_harness = io  # pylint: disable=protected-access
+
+    status = await external_harness_helpers.set_external_harness_permission_mode(adapter, "session-1", "auto")
+
+    assert status == "refused"
+    assert adapter._external_harness_permission_mode == "plan"  # pylint: disable=protected-access
+    rails.set_permission_mode.assert_not_called()
+    # The person's choice is kept for the session's later turns; asking again retries it.
+    assert metadata["session_runtime_binding"]["permission_mode"] == "auto"
+    client.set_permission_mode.side_effect = None
+    assert await external_harness_helpers.set_external_harness_permission_mode(adapter, "session-1", "auto") == "applied"
+    assert adapter._external_harness_permission_mode == "auto"  # pylint: disable=protected-access
 
 
 @pytest.mark.asyncio
@@ -602,7 +626,7 @@ async def test_a_mode_set_with_no_running_cli_or_that_switches_the_asking_waits_
         "load_persisted_external_harness_binding",
         lambda session_id: {"provider_name": "claudecode"},
     )
-    assert await external_harness_helpers.set_external_harness_permission_mode(None, "session-1", "auto") is False
+    assert await external_harness_helpers.set_external_harness_permission_mode(None, "session-1", "auto") == "pending"
     assert metadata["session_runtime_binding"]["permission_mode"] == "auto"
 
     client = SimpleNamespace(set_permission_mode=AsyncMock())
@@ -611,10 +635,10 @@ async def test_a_mode_set_with_no_running_cli_or_that_switches_the_asking_waits_
         state=HarnessState.IDLE,
         _harness=SimpleNamespace(_client=client),
     )
-    applied = await external_harness_helpers.set_external_harness_permission_mode(
+    status = await external_harness_helpers.set_external_harness_permission_mode(
         adapter, "session-1", "bypassPermissions",
     )
-    assert applied is False
+    assert status == "pending"
     client.set_permission_mode.assert_not_awaited()
     assert adapter._external_harness_permission_mode == "default"  # pylint: disable=protected-access
     assert metadata["session_runtime_binding"]["permission_mode"] == "bypassPermissions"

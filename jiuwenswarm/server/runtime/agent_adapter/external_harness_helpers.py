@@ -1196,11 +1196,12 @@ def _apply_codex_approval_policy(io: Any, mode: str) -> bool:
 
 
 async def _apply_permission_mode(io: Any, mode: str, provider_name: str = "claudecode") -> bool:
-    """Set the CLI's permission mode; return whether the CLI was given it.
+    """Set the CLI's permission mode; return whether the CLI took it.
 
     The Claude Code CLI refuses a mode it cannot run in, such as Auto on a
     model without it; it then goes on in its own mode, which it names in the
-    turn's init message, and the turn runs.
+    turn's init message, the turn runs, and this returns False. For Codex the
+    mode is the approval policy of its next turns; True says the client holds it.
     """
     if provider_name == "codex":
         return _apply_codex_approval_policy(io, mode)
@@ -1217,11 +1218,19 @@ async def _apply_permission_mode(io: Any, mode: str, provider_name: str = "claud
             mode,
             _visible_error(exc, "mode refused"),
         )
+        return False
     return True
 
 
-async def set_external_harness_permission_mode(adapter: Any, session_id: str, mode: str) -> bool:
-    """Set the permission mode of an External Harness session now; return whether its running CLI took it.
+async def set_external_harness_permission_mode(adapter: Any, session_id: str, mode: str) -> str:
+    """Set the permission mode of an External Harness session now; return what came of it.
+
+    The status is ``applied`` when the running Claude Code CLI took the mode
+    now, ``next_turn`` when a running Codex session holds it for its next
+    turns, ``pending`` when no CLI runs or the change switches the asking on
+    or off (it reaches the CLI with the session's next message), and
+    ``refused`` when the running CLI kept its own mode: the session's mode
+    then stays as it was, and the client may ask again.
 
     ``adapter`` is the session's adapter, or None when no harness of the
     session runs. The mode is kept with the session's binding, so the
@@ -1247,18 +1256,18 @@ async def set_external_harness_permission_mode(adapter: Any, session_id: str, mo
     _store_permission_mode(session_id, mode)
     io = getattr(adapter, "_external_harness", None) if adapter is not None else None
     if io is None:
-        return False
+        return "pending"
     unasked = _UNASKED_MODES[provider_name]
     current_mode = getattr(adapter, "_external_harness_permission_mode", None)
     if (current_mode or unasked) == unasked or mode == unasked:
-        return False
+        return "pending"
     if not await _apply_permission_mode(io, mode, provider_name):
-        return False
+        return "refused"
     adapter._external_harness_permission_mode = mode  # pylint: disable=protected-access
     rails = _external_harness_rails(provider_name)
     if rails is not None:
         rails.set_permission_mode(session_id, mode)
-    return True
+    return "next_turn" if provider_name == "codex" else "applied"
 
 
 def _expert_model(binding: Mapping[str, Any], provider_name: str) -> str:
@@ -2216,11 +2225,13 @@ async def _ensure_external_harness(
         unasked = _UNASKED_MODES[provider_name]
         was_asking = (current_mode or unasked) != unasked
         now_asking = requested_mode != unasked
-        if was_asking and now_asking and await _apply_permission_mode(existing, requested_mode, provider_name):
-            adapter._external_harness_permission_mode = requested_mode  # pylint: disable=protected-access
-            rails = _external_harness_rails(provider_name)
-            if rails is not None:
-                rails.set_permission_mode(session_id, requested_mode)
+        if was_asking and now_asking:
+            # A CLI that refuses the mode keeps its own; a restart would not change that.
+            if await _apply_permission_mode(existing, requested_mode, provider_name):
+                adapter._external_harness_permission_mode = requested_mode  # pylint: disable=protected-access
+                rails = _external_harness_rails(provider_name)
+                if rails is not None:
+                    rails.set_permission_mode(session_id, requested_mode)
             return existing
         # Whether the session asks is fixed when its harness starts: restart it
         # in the new mode; the CLI session resumes from its checkpoint.

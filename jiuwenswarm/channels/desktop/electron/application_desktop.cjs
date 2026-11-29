@@ -108,6 +108,8 @@ function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow, linkT
       const rememberable = declared(url, frame.links);
       if (!(rememberable && linkTrust.has(frame.pluginId, url.origin))) {
         const answer = await confirmLink(frame, url, rememberable);
+        // The frame may have gone while the person answered: then nothing is recorded and nothing opens.
+        if (frames.get(frame.key) !== frame) throw new Error('FRAME_NOT_ATTACHED');
         if (!answer.open) return { opened: false };
         if (answer.remember) linkTrust.add(frame.pluginId, url.origin);
       }

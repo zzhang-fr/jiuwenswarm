@@ -13,7 +13,7 @@ function memoryTrust() {
   return { kept, has: (plugin, origin) => kept.has(`${plugin} ${origin}`), add: (plugin, origin) => kept.add(`${plugin} ${origin}`) };
 }
 
-function fixture({ answer = 1, checked = false, linkTrust = memoryTrust() } = {}) {
+function fixture({ answer = 1, checked = false, linkTrust = memoryTrust(), messageBox = null } = {}) {
   const handlers = new Map();
   const opened = [];
   const asked = [];
@@ -21,7 +21,12 @@ function fixture({ answer = 1, checked = false, linkTrust = memoryTrust() } = {}
   const controller = createApplicationDesktop({
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler), removeHandler: channel => handlers.delete(channel) },
     shell: { openExternal: async url => { opened.push(url); } },
-    dialog: { showMessageBox: async (_window, options) => { asked.push(options); return { response: answer, checkboxChecked: checked }; } },
+    dialog: {
+      showMessageBox: async (_window, options) => {
+        asked.push(options);
+        return messageBox ? messageBox(options) : { response: answer, checkboxChecked: checked };
+      },
+    },
     getMainWindow: () => owner,
     linkTrust,
   });
@@ -94,6 +99,21 @@ test('an undeclared origin can open once confirmed but is never remembered', asy
   await call('request', 'f1', open('https://other.example/x'));
   assert.equal(asked.length, 2);
   assert.deepEqual(opened, ['https://other.example/x', 'https://other.example/x']);
+});
+
+test('a frame that detaches while the person answers records nothing and opens nothing', async () => {
+  const linkTrust = memoryTrust();
+  let answer;
+  const waiting = new Promise(resolve => { answer = resolve; });
+  const { call, opened } = fixture({ linkTrust, messageBox: () => waiting });
+  await call('attach', 'f1', 'example-plugin', LINKS);
+  const request = call('request', 'f1', open('https://sign-in.example.com/a'));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await call('detach', 'f1');
+  answer({ response: 0, checkboxChecked: true });
+  await assert.rejects(request, /FRAME_NOT_ATTACHED/);
+  assert.equal(opened.length, 0);
+  assert.equal(linkTrust.kept.size, 0);
 });
 
 test('the desktop keeps "Don\'t ask again" in its own file and reads it back', () => {

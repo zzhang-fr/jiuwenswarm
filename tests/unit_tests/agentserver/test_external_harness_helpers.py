@@ -1345,6 +1345,42 @@ def test_project_worktree_works_in_a_linked_worktree_of_the_project(
 
 
 @needs_git
+def test_a_session_in_a_worktree_stays_there_when_the_flag_is_not_sent_again(
+    tmp_path, monkeypatch, isolated_git
+):
+    project = _repository(tmp_path / "repo")
+    sessions = tmp_path / "sessions"
+    _sessions_in(monkeypatch, sessions)
+    folder = external_harness_helpers._external_workspace(_worktree_adapter(project), "s1")
+    monkeypatch.setattr(
+        external_harness_helpers, "get_session_metadata",
+        lambda session_id, **_kwargs: {"project_dir": str(project)},
+    )
+
+    # The adapter is made again, as after a restart, and the request has no flag.
+    restarted = SimpleNamespace(_project_dir="")
+    external_harness_helpers._bind_external_workspace(restarted, {"project_dir": str(project)})
+
+    assert external_harness_helpers._external_workspace(restarted, "s1") == folder
+    # A copy of the session forks the CLI session from the same folder.
+    assert external_harness_helpers._session_workspace("s1") == folder
+    # Another session of the project, with no worktree, works in the project.
+    other = SimpleNamespace(_project_dir=str(project))
+    assert external_harness_helpers._external_workspace(other, "s2") == project.resolve()
+
+
+@needs_git
+def test_a_worktree_of_another_repository_is_not_taken(tmp_path, monkeypatch, isolated_git):
+    first = _repository(tmp_path / "first")
+    second = _repository(tmp_path / "second")
+    _sessions_in(monkeypatch, tmp_path / "sessions")
+    external_harness_helpers._external_workspace(_worktree_adapter(first), "s1")
+
+    adapter = SimpleNamespace(_project_dir=str(second))
+    assert external_harness_helpers._external_workspace(adapter, "s1") == second.resolve()
+
+
+@needs_git
 def test_project_without_worktree_or_git_is_used_as_it_is(tmp_path, monkeypatch, isolated_git):
     plain = tmp_path / "plain"
     plain.mkdir()

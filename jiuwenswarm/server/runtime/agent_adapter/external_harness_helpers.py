@@ -332,10 +332,15 @@ async def load_persisted_external_harness_binding(
 
 
 def _session_workspace(session_id: str) -> Path:
-    """Return the working folder an External Harness of the session runs in."""
+    """Return the working folder an External Harness of the session runs in.
+
+    A session that works in a linked worktree of its project runs in that
+    worktree (``_existing_session_worktree``).
+    """
     project_dir = get_session_metadata(session_id, cache_bust=True).get("project_dir")
     if isinstance(project_dir, str) and project_dir.strip():
-        return Path(project_dir.strip()).expanduser().resolve(strict=False)
+        project = Path(project_dir.strip()).expanduser().resolve(strict=False)
+        return _existing_session_worktree(project, session_id) or project
     return get_default_project_session_workspace_dir(session_id).resolve(strict=False)
 
 
@@ -1188,6 +1193,31 @@ def _discard_worktree(project: Path, folder: Path) -> None:
             logger.warning("External Harness worktree cleanup failed: %s", error)
 
 
+def _existing_session_worktree(project: Path, session_id: str) -> Path | None:
+    """The session's worktree of ``project`` if one was made, read without running git.
+
+    The worktree is the session's own workspace folder, so it is the record that
+    the session works in a worktree: a later start or a copy of the session finds
+    it even when the request does not ask for ``project_worktree`` again. Its
+    ``.git`` file names the repository it belongs to; a folder of another
+    repository, or one that is no worktree, is not taken.
+    """
+    folder = get_default_project_session_workspace_dir(session_id).resolve(strict=False)
+    try:
+        pointer = (folder / ".git").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not pointer.startswith("gitdir:"):
+        return None
+    gitdir = Path(pointer[len("gitdir:"):].strip())
+    if not gitdir.is_absolute():
+        gitdir = folder / gitdir
+    worktrees = (project / ".git" / "worktrees").resolve(strict=False)
+    if gitdir.resolve(strict=False).parent != worktrees:
+        return None
+    return folder
+
+
 def _session_worktree(project: Path, session_id: str) -> Path:
     """The session's linked Git worktree of ``project``, made on first use.
 
@@ -1261,7 +1291,9 @@ def _external_workspace(adapter: Any, session_id: str) -> Path:
         project = Path(project_dir).expanduser().resolve(strict=False)
         if getattr(adapter, "_project_worktree", False) is True:
             return _session_worktree(project, session_id)
-        return project
+        # A session that works in a worktree stays there, also when the
+        # request does not ask for it again, as after a restart.
+        return _existing_session_worktree(project, session_id) or project
     return get_default_project_session_workspace_dir(session_id).resolve(strict=False)
 
 

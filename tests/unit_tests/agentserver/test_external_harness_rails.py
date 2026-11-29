@@ -139,13 +139,26 @@ def test_settings_carry_the_hooks_and_keep_the_manifest_settings() -> None:
         rails.settings("session-1", "/etc/claude/settings.json")
 
 
-def test_settings_survive_only_without_provider_endpoint_settings() -> None:
-    survive = external_harness_rails.settings_survive
-    assert survive({"model": {"model": "haiku"}})
-    assert survive({"model": "haiku"})
-    assert not survive({"model": {"model": "haiku", "api_base": "https://example.invalid"}})
-    assert not survive({"fallback_model": {"api_key": "k"}})
-    assert not survive({"settings_env": {"X": "1"}})
+def test_an_expert_with_its_own_endpoint_keeps_the_hooks_at_the_cli() -> None:
+    # The Claude Code provider merges the endpoint into the settings that carry the hooks.
+    from openjiuwen.harness_providers.claudecode.config import ClaudeCodeHarnessConfig
+    from openjiuwen.harness_providers.claudecode.options import build_claude_options
+
+    rails = _rails_with(RecordingRail())
+    config = ClaudeCodeHarnessConfig.from_mapping({
+        "model": {"model": "glm-5", "api_base": "https://models.example/anthropic", "api_key": "k-1"},
+        "settings": rails.settings("session-1", json.dumps({"env": {"A": "1"}})),
+    })
+    options = build_claude_options(
+        sdk=SimpleNamespace(ClaudeAgentOptions=lambda **kwargs: SimpleNamespace(**kwargs)),
+        config=config, model=config.model, cwd=None, env={}, system_prompt="", session_id=None,
+        resume=None, mcp_servers={}, can_use_tool=None, stderr=None,
+    )
+
+    settings = json.loads(options.settings)
+    assert settings["hooks"]["PreToolUse"][-1]["hooks"][0]["url"] == rails.hook_url("session-1")
+    assert settings["env"]["A"] == "1"
+    assert settings["env"]["ANTHROPIC_BASE_URL"] == "https://models.example/anthropic"
 
 
 def test_codex_hook_hash_is_the_one_codex_trusts() -> None:
@@ -584,7 +597,7 @@ async def test_start_of_a_codex_session_gives_the_cli_command_hooks_and_no_tools
 
 
 @pytest.mark.asyncio
-async def test_start_fails_when_the_provider_would_drop_the_hooks(
+async def test_start_of_an_expert_with_its_own_endpoint_gives_the_cli_the_hooks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
 ) -> None:
@@ -592,12 +605,16 @@ async def test_start_fails_when_the_provider_would_drop_the_hooks(
     rails = ExternalHarnessRails()
     rails._rails["recording"] = RecordingRail()  # pylint: disable=protected-access
     monkeypatch.setattr(external_harness_helpers, "_external_harness_rails", lambda provider: rails)
+    endpoint = {"model": "haiku", "api_base": "https://example.invalid", "api_key": "k-1"}
 
-    with pytest.raises(ValueError, match="hooks of the enabled rail extensions cannot be installed|无法"):
-        await _start(tmp_path, {"model": {"model": "haiku", "api_base": "https://example.invalid"}})
+    await _start(tmp_path, {"model": endpoint, "settings_env": {"X": "1"}})
 
-    assert "create" not in captured
-    assert not rails.serves("session-1")
+    config = captured["create"]["config"]
+    assert config["model"] == endpoint
+    hook = json.loads(config["settings"])["hooks"]["PreToolUse"][0]["hooks"][0]
+    assert hook["url"] == rails.hook_url("session-1")
+    assert rails.serves("session-1")
+    rails._server.close()  # pylint: disable=protected-access
 
 
 def _io(chunks: list[OutputSchema], **overrides: Any) -> SimpleNamespace:

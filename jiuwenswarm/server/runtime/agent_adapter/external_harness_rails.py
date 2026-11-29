@@ -824,22 +824,6 @@ def codex_hook_hash(event: str, matcher: str | None, command: str, timeout: int)
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def settings_survive(config: Mapping[str, Any]) -> bool:
-    """Whether the provider hands ``config["settings"]`` to the CLI.
-
-    The Claude Code provider replaces the configured settings value with one
-    of its own when it injects a model endpoint or settings environment
-    (``build_claude_options``): then hooks given through it are not installed.
-    """
-    if config.get("settings_env"):
-        return False
-    for key in ("model", "fallback_model"):
-        model = config.get(key)
-        if isinstance(model, Mapping) and (model.get("api_base") or model.get("api_key")):
-            return False
-    return True
-
-
 _RAILS: ExternalHarnessRails | None = None
 
 

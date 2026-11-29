@@ -981,6 +981,178 @@ async def _apply_permission_mode(io: Any, mode: str, provider_name: str = "claud
     return True
 
 
+_IMAGE_MIME_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+def _rendered_envelope(rendered: str) -> dict[str, Any] | None:
+    """Return the JSON envelope a rendered user turn ends with, or None."""
+    decoder = json.JSONDecoder()
+    start = rendered.find("{")
+    while start >= 0:
+        try:
+            value, end = decoder.raw_decode(rendered, start)
+        except json.JSONDecodeError:
+            value, end = None, -1
+        if isinstance(value, dict) and not rendered[end:].strip():
+            return value
+        start = rendered.find("{", start + 1)
+    return None
+
+
+def _person_input_items(request: AgentRequest, rendered: Any) -> list[dict[str, Any]] | None:
+    """Return the person's message as sent, for the CLI, or None to send the rendered turn.
+
+    The pictures the person attached come first, then the words exactly as
+    typed, then Swarm's own fields of the message (the rendered envelope less
+    its ``content``) as a text of their own. Only a turn whose envelope holds
+    the words unchanged is given this way: a command Swarm rewrote, a client
+    event or a resumed interaction keeps its rendered form.
+    """
+    if not isinstance(rendered, str):
+        return None
+    params = request.params if isinstance(request.params, dict) else {}
+    words = params.get("content") or params.get("query")
+    if not isinstance(words, str) or not words.strip():
+        return None
+    envelope = _rendered_envelope(rendered)
+    if envelope is None or envelope.get("content") != words:
+        return None
+    files = params.get("files") if isinstance(params.get("files"), dict) else {}
+    items: list[dict[str, Any]] = []
+    for image in files.get("uploaded_images") or []:
+        path = image.get("path") if isinstance(image, dict) else None
+        if not isinstance(path, str) or not os.path.isfile(path):
+            continue
+        mime_type = str(image.get("mime_type") or "") or _IMAGE_MIME_TYPES.get(Path(path).suffix.lower(), "")
+        if mime_type:
+            items.append({"type": "image", "path": path, "mime_type": mime_type})
+    context = {key: value for key, value in envelope.items() if key != "content"}
+    items.append({"type": "text", "text": words})
+    items.append({"type": "text", "text": json.dumps(context, ensure_ascii=False)})
+    return items
+
+
+def _codex_wire_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {"type": "localImage", "path": item["path"]} if item["type"] == "image"
+        else {"type": "text", "text": item["text"]}
+        for item in items
+    ]
+
+
+def _claude_content_blocks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    import base64
+
+    blocks: list[dict[str, Any]] = []
+    for item in items:
+        if item["type"] == "image":
+            data = base64.b64encode(Path(item["path"]).read_bytes()).decode("ascii")
+            blocks.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": item["mime_type"], "data": data},
+            })
+        else:
+            blocks.append({"type": "text", "text": item["text"]})
+    return blocks
+
+
+def _person_inputs(io: Any, provider_name: str) -> dict[str, list[dict[str, Any]]] | None:
+    """Return the session's inputs waiting to reach the CLI as sent, keyed by their rendered text.
+
+    The providers send a turn's input to the CLI as one text. Until they take
+    structured input, the input is replaced where the provider hands it to its
+    SDK client, reached through private attributes as for the permission mode:
+    Codex's App Server client (``turn_start``, ``turn_steer``), Claude Code's
+    ``_submit``. Returns None when the provider offers neither.
+    """
+    held = getattr(io, "_person_inputs", None)
+    if isinstance(held, dict):
+        return held
+    held = {}
+    if provider_name == "codex":
+        client = _codex_app_client(io)
+        turn_start = getattr(client, "turn_start", None)
+        turn_steer = getattr(client, "turn_steer", None)
+        if not callable(turn_start) or not callable(turn_steer):
+            return None
+
+        def _as_sent(input_items: Any) -> Any:
+            if isinstance(input_items, list) and len(input_items) == 1 and isinstance(input_items[0], dict):
+                items = held.pop(str(input_items[0].get("text")), None)
+                if items is not None:
+                    return _codex_wire_items(items)
+            return input_items
+
+        async def _turn_start(thread_id: str, input_items: Any, params: Any = None) -> Any:
+            return await turn_start(thread_id, _as_sent(input_items), params)
+
+        async def _turn_steer(thread_id: str, expected_turn_id: str, input_items: Any) -> Any:
+            return await turn_steer(thread_id, expected_turn_id, _as_sent(input_items))
+
+        policy = getattr(turn_start, "session_approval_policy", None)
+        if policy is not None:
+            _turn_start.session_approval_policy = policy  # type: ignore[attr-defined]
+        client.turn_start = _turn_start
+        client.turn_steer = _turn_steer
+    elif provider_name == "claudecode":
+        harness = getattr(io, "_harness", None)
+        submit = getattr(harness, "_submit", None)
+        if not callable(submit):
+            return None
+
+        async def _submit(client: Any, *, message_id: str, text: Any) -> Any:
+            items = held.pop(text, None) if isinstance(text, str) else None
+            if items is not None:
+                text = _claude_content_blocks(items)
+            return await submit(client, message_id=message_id, text=text)
+
+        harness._submit = _submit  # pylint: disable=protected-access
+    else:
+        return None
+    io._person_inputs = held  # pylint: disable=protected-access
+    return held
+
+
+def _binding_provider(adapter: Any) -> str:
+    binding = getattr(adapter, "_external_harness_binding", None)
+    return str(binding.get("provider_name") or "") if isinstance(binding, dict) else ""
+
+
+def _offer_person_input(
+    io: Any,
+    provider_name: str,
+    request: AgentRequest,
+    query: Any,
+    *,
+    rails: Any = None,
+    rail_session: str = "",
+) -> None:
+    """Have the CLI receive the person's message as sent in place of the rendered ``query``.
+
+    With ``rails``, the turn's ``UserPromptSubmit`` hook carries Swarm's own
+    fields of the message as added context of the turn, so the message itself
+    holds the pictures and the words alone; otherwise the fields follow the
+    words as a text of their own.
+    """
+    items = _person_input_items(request, query)
+    if items is None:
+        return
+    held = _person_inputs(io, provider_name)
+    if held is None:
+        logger.warning("External Harness input goes as rendered text: the %s provider offers no client", provider_name)
+        return
+    if rails is not None:
+        fields = items.pop()
+        rails.add_turn_context(rail_session, fields["text"])
+    held[query] = items
+
+
 def _requested_permission_mode(request: AgentRequest, provider_name: str) -> str | None:
     """Return the permission mode a chat.send asks for, validated."""
     params = request.params if isinstance(request.params, dict) else {}
@@ -1367,6 +1539,9 @@ async def steer_external_harness(
             # The turn ended while the images were checked.
             ended = True
         else:
+            if not images:
+                # A steer with images already reaches the provider as structured input.
+                _offer_person_input(io, _binding_provider(adapter), request, query)
             try:
                 await io.harness.send(_steer_content(query, images), mode=DeliveryMode.STEER)
             except HarnessStateError:
@@ -1902,6 +2077,10 @@ async def process_external_harness_stream(
             )
             return
 
+    if not resume:
+        _offer_person_input(
+            io, _binding_provider(adapter), request, query, rails=rails, rail_session=rail_session,
+        )
     try:
         receipt = await io.send(query)
     except Exception as exc:

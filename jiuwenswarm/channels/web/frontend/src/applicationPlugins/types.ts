@@ -16,6 +16,8 @@ export interface ApplicationPluginContribution {
   render_mode: 'bundled' | 'iframe' | 'none';
   component?: string;
   entry_url?: string;
+  /** Origins whose pages the plugin may open beside its frame in the desktop app (`scheme://host[:port]`). */
+  desktop_pages?: string[];
   position: number;
 }
 

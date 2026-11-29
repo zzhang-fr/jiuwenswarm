@@ -30,11 +30,14 @@ export function normalizeApplicationPluginManifest(value: unknown): ApplicationP
   if (!value || typeof value !== 'object') return [];
   const manifest = value as Partial<ApplicationPluginManifest>;
   if (manifest.api_version !== 1 || !Array.isArray(manifest.plugins)) return [];
-  return manifest.plugins.filter(isContribution).map(plugin => (
-    plugin.entry_url
-      ? { ...plugin, entry_url: publicEntryUrl(plugin.entry_url) }
-      : plugin
-  )).sort((left, right) => left.position - right.position);
+  return manifest.plugins.filter(isContribution)
+    .map(plugin => {
+      const { desktop_pages: pages, ...rest } = plugin;
+      const origins = Array.isArray(pages) ? pages.filter((item): item is string => typeof item === 'string') : [];
+      const entry = rest.entry_url ? { ...rest, entry_url: publicEntryUrl(rest.entry_url) } : rest;
+      return origins.length ? { ...entry, desktop_pages: origins } : entry;
+    })
+    .sort((left, right) => left.position - right.position);
 }
 
 export function enabledApplicationPlugins(plugins: ApplicationPluginContribution[]): ApplicationPluginContribution[] {

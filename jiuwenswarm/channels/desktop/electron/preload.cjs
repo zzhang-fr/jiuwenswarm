@@ -40,6 +40,17 @@ const desktopApi = Object.freeze({
       return () => ipcRenderer.removeListener('desktop:presentation:closed', listener);
     },
   }),
+  // Native pages beside an application plugin's frame; the renderer relays the frame's requests.
+  pages: Object.freeze({
+    attach: (frameKey, pluginId, origins) => invoke('desktop:pages:attach', frameKey, pluginId, origins),
+    request: (frameKey, request) => invoke('desktop:pages:request', frameKey, request),
+    detach: frameKey => invoke('desktop:pages:detach', frameKey),
+    onEvent: callback => {
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('desktop:pages:event', listener);
+      return () => ipcRenderer.removeListener('desktop:pages:event', listener);
+    },
+  }),
   launchId,
   apiBase: frontendOnly ? 'http://127.0.0.1:19000' : '',
   wsBase: frontendOnly ? 'ws://127.0.0.1:19000' : '',

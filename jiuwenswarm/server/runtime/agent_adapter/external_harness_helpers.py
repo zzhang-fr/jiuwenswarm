@@ -30,6 +30,8 @@ from openjiuwen.harness_protocol import (
     HarnessState,
     HarnessStateError,
     HostCapability,
+    ModelSelection,
+    ProviderEvent,
     ResumePolicy,
     UnsupportedHarnessCapabilityError,
     json_value_to_builtin,
@@ -60,6 +62,12 @@ from jiuwenswarm.server.runtime.session.history_io import run_stream_parser
 logger = logging.getLogger(__name__)
 _BINDING_LOCK = threading.RLock()
 _EXTERNAL_HARNESS_KIND = "external_harness"
+# The provider event that carries the Claude Code CLI's ``init`` message of a turn.
+_CLAUDE_INIT_EVENT = "system/init"
+# The provider event that carries the Claude Code CLI's report of a tool call its permission check refused.
+_CLAUDE_PERMISSION_DENIED_EVENT = "system/permission_denied"
+# The provider event that carries the Claude Code CLI's status messages, among them each change of its permission mode.
+_CLAUDE_STATUS_EVENT = "system/status"
 _TERMINAL_KINDS = frozenset({"finished", "failed", "aborted"})
 _PROVIDER_TO_CLI_AGENT = {
     "claudecode": "claude",
@@ -89,6 +97,10 @@ CODEX_PERMISSION_MODES = (
     "never",
 )
 _PERMISSION_MODES = {"claudecode": CLAUDE_PERMISSION_MODES, "codex": CODEX_PERMISSION_MODES}
+# The longest model name a chat.send may give an External Harness session.
+_MAX_MODEL_NAME = 200
+# The model value with which the Claude Code CLI runs the model it picks when none is configured.
+_CLAUDE_DEFAULT_MODEL = "default"
 # The mode of each CLI in which a session asks nothing: a session starts in it unless a mode is given.
 _UNASKED_MODES = {"claudecode": _BYPASS_PERMISSION_MODE, "codex": "never"}
 _CLI_AGENT_LABELS = {
@@ -149,6 +161,10 @@ _ERROR_TEXT: dict[str, tuple[str, str]] = {
     "permission_mode_unsupported": (
         "该三方专家不支持切换 permission_mode",
         "This external expert does not take a permission_mode",
+    ),
+    "invalid_model": (
+        "model 必须是不含空白的字符串，最多 {limit} 个字符",
+        "model must be a string without whitespace, of at most {limit} characters",
     ),
     "startup_failed": (
         "External Harness 启动失败",
@@ -798,6 +814,197 @@ async def _persist_external_harness_checkpoint(
         )
 
 
+def _cli_command_observer(provider_name: str, report: dict[str, Any]) -> Any:
+    """Return an event observer that keeps the CLI's latest report of its commands in ``report``, or None.
+
+    The Claude Code CLI names the slash commands it loaded in the ``init``
+    message of every turn (``slash_commands``), and which of them are skills
+    (``skills``). The provider hands that message on as the provider event
+    ``system/init``.
+    """
+    if provider_name != "claudecode":
+        return None
+
+    async def _observe(envelope: Any) -> None:
+        event = getattr(envelope, "event", None)
+        if not isinstance(event, ProviderEvent) or event.event_type != _CLAUDE_INIT_EVENT:
+            return
+        data = json_value_to_builtin(event.payload)
+        if isinstance(data, dict) and isinstance(data.get("slash_commands"), list):
+            report["init"] = data
+
+    return _observe
+
+
+def _cli_commands(init: Mapping[str, Any], server_info: Any) -> dict[str, Any]:
+    """The CLI's commands as the session's metadata keeps them.
+
+    Each command the CLI loaded, in its order, with the description and the
+    argument hint its server info gives (a command file's description ends
+    with ``(project)`` or ``(user)``, as the CLI labels it), and the names of
+    the skills among them.
+    """
+    listed = server_info.get("commands") if isinstance(server_info, Mapping) else None
+    described = {
+        str(item.get("name")): item
+        for item in (listed if isinstance(listed, list) else [])
+        if isinstance(item, Mapping)
+    }
+    commands = []
+    for name in init.get("slash_commands") or []:
+        if not isinstance(name, str) or not name:
+            continue
+        about = described.get(name, {})
+        commands.append({
+            "name": name,
+            "description": str(about.get("description") or ""),
+            "argument_hint": str(about.get("argumentHint") or ""),
+        })
+    skills = [name for name in init.get("skills") or [] if isinstance(name, str) and name]
+    return {"provider": "claudecode", "commands": commands, "skills": skills}
+
+
+def _cli_permission_observer(provider_name: str, report: dict[str, Any]) -> Any:
+    """Return an event observer that keeps the turn's permission modes and refused tool calls in ``report``, or None.
+
+    The Claude Code CLI names the permission mode it runs a turn in in the
+    turn's ``init`` message (``permissionMode``), which differs from the mode
+    the session asked for when the CLI cannot run in that mode, as Auto on a
+    model without it; it reports each later change of its mode in a
+    ``status`` message, as when an approved plan leaves Plan. A ``status``
+    message before the turn's ``init`` is the change the session asked for
+    before the turn. The CLI reports each tool call its permission check
+    refused without asking, such as a call its Auto mode's classifier
+    blocked, as a ``permission_denied`` system message: the tool, its call
+    id, the kind of the decision (``decision_reason_type``, ``classifier``
+    for Auto's classifier) and its reason. The provider hands these messages
+    on as the provider events ``system/init``, ``system/status`` and
+    ``system/permission_denied``; each mode and each refusal is kept with
+    the time of its event (``at``, Unix seconds).
+    """
+    if provider_name != "claudecode":
+        return None
+
+    async def _observe(envelope: Any) -> None:
+        event = getattr(envelope, "event", None)
+        if not isinstance(event, ProviderEvent):
+            return
+        data = json_value_to_builtin(event.payload)
+        if not isinstance(data, dict):
+            return
+        at = float(getattr(envelope, "timestamp", 0.0) or 0.0)
+        mode = data.get("permissionMode")
+        if event.event_type in (_CLAUDE_INIT_EVENT, _CLAUDE_STATUS_EVENT) and isinstance(mode, str) and mode:
+            modes = report.setdefault("modes", [])
+            if event.event_type == _CLAUDE_INIT_EVENT and not modes:
+                modes.append({"mode": mode, "at": at})
+            elif modes and mode != modes[-1]["mode"]:
+                modes.append({"mode": mode, "at": at})
+            return
+        if event.event_type != _CLAUDE_PERMISSION_DENIED_EVENT:
+            return
+        report.setdefault("denied", []).append({
+            "tool": str(data.get("tool_name") or ""),
+            "call_id": str(data.get("tool_use_id") or ""),
+            "reason_type": str(data.get("decision_reason_type") or ""),
+            "reason": str(data.get("decision_reason") or data.get("message") or ""),
+            "at": at,
+        })
+
+    return _observe
+
+
+def _observe_all(observers: list[Any]) -> Any:
+    """Return one event observer that hands each event to ``observers`` in order."""
+
+    async def _observe(envelope: Any) -> None:
+        for observer in observers:
+            await observer(envelope)
+
+    return _observe
+
+
+def _begin_cli_permissions(io: Any, request: AgentRequest, requested: str | None = None) -> None:
+    """Start the session's report of a new turn's permissions, under the turn's request id.
+
+    ``requested`` is the permission mode the session runs the turn in.
+    """
+    report = getattr(io, "_cli_permissions", None)
+    if isinstance(report, dict):
+        report.clear()
+        report["request_id"] = str(request.request_id or "")
+        report["requested"] = requested
+
+
+async def _persist_cli_permissions(io: Any, session_id: str) -> None:
+    """Keep the CLI's report of the turn's permissions in the session's metadata.
+
+    ``session.get_metadata`` then gives it as ``external_harness_permissions``:
+    the request id of the turn, the mode the session asked for
+    (``requested``), the mode the CLI started the turn in followed by each
+    mode it changed to after that (``modes``), and each tool call the CLI's
+    permission check refused in it (``denied``), each with the time the CLI
+    reported it (``at``), so that a client tells the person in which mode
+    the turn ran and why a call did not run, at the point of the turn where
+    it happened. The report of each turn replaces the last one's.
+    """
+    report = getattr(io, "_cli_permissions", None)
+    if not isinstance(report, dict) or "request_id" not in report:
+        return
+    try:
+        update_session_metadata(
+            session_id=session_id,
+            external_harness_permissions={
+                "provider": "claudecode",
+                "request_id": report["request_id"],
+                "requested": report.get("requested"),
+                "modes": list(report.get("modes") or []),
+                "denied": list(report.get("denied") or []),
+            },
+            touch_last_message_at=False,
+            cache_bust=True,
+            sync_write=True,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Keeping the CLI's permissions failed for session %s: %s",
+            session_id,
+            _visible_error(exc, "permissions not kept"),
+        )
+
+
+async def _persist_cli_commands(io: Any, session_id: str) -> None:
+    """Keep the commands the session's CLI last reported in the session's metadata.
+
+    ``session.get_metadata`` then gives them as ``external_harness_commands``,
+    so that a client offers the session's slash commands. Nothing is written
+    while the report is unchanged.
+    """
+    report = getattr(io, "_cli_commands", None)
+    if not isinstance(report, dict) or not isinstance(report.get("init"), dict):
+        return
+    try:
+        client = _claude_sdk_client(io)
+        server_info = await client.get_server_info() if client is not None else None
+        commands = _cli_commands(report["init"], server_info)
+        if commands == report.get("kept"):
+            return
+        update_session_metadata(
+            session_id=session_id,
+            external_harness_commands=commands,
+            touch_last_message_at=False,
+            cache_bust=True,
+            sync_write=True,
+        )
+        report["kept"] = commands
+    except Exception as exc:
+        logger.warning(
+            "Keeping the CLI's commands failed for session %s: %s",
+            session_id,
+            _visible_error(exc, "commands not kept"),
+        )
+
+
 async def start_external_harness(
     *,
     session_id: str,
@@ -809,17 +1016,22 @@ async def start_external_harness(
     cwd: str | Path,
     env: Mapping[str, str],
     permission_mode: str | None = None,
+    model: str | None = None,
 ) -> HarnessIOAdapter:
     """Create and start one session-owned External Harness adapter.
 
     ``permission_mode`` is the session's own mode; without one the mode of
     the expert's manifest applies. A Claude Code session in any mode but
     ``bypassPermissions`` asks before a tool runs, and so does a Codex session
-    in any approval policy but ``never``.
+    in any approval policy but ``never``. ``model`` is the session's own
+    model; without one the model of the expert's manifest applies.
     """
     config = _merge_host_external_cli_config(provider_name, _runtime_config(runtime))
     if permission_mode is not None and provider_name in _PERMISSION_MODES:
         config["permission_mode"] = permission_mode
+    if model:
+        configured = config.get("model")
+        config["model"] = {**(configured if isinstance(configured, Mapping) else {}), "model": model}
     asks = _session_asks(provider_name, config)
     mode = str(config.get("permission_mode") or _UNASKED_MODES.get(provider_name, ""))
     rails = _external_harness_rails(provider_name)
@@ -875,8 +1087,19 @@ async def start_external_harness(
             mcp_servers=(*context.mcp_servers, rails.mcp_server(session_id)),
             host_capabilities=context.host_capabilities | {HostCapability.MCP_SERVERS},
         )
+    cli_commands: dict[str, Any] = {}
+    cli_permissions: dict[str, Any] = {}
+    observers = [
+        observer
+        for observer in (
+            _cli_command_observer(provider_name, cli_commands),
+            _cli_permission_observer(provider_name, cli_permissions),
+        )
+        if observer is not None
+    ]
+    observing = {"event_observer": _observe_all(observers)} if observers else {}
     if asks:
-        io = HarnessIOAdapter(harness, emit_turn_lifecycle=True, auto_approve_tools=False)
+        io = HarnessIOAdapter(harness, emit_turn_lifecycle=True, auto_approve_tools=False, **observing)
         if rails is not None:
             from jiuwenswarm.server.runtime.agent_adapter.external_harness_rails import (
                 RailApprovalHandler,
@@ -887,7 +1110,10 @@ async def start_external_harness(
                 interactions=RailApprovalHandler(rails, session_id, io),
             )
     else:
-        io = HarnessIOAdapter(harness, emit_turn_lifecycle=True)
+        io = HarnessIOAdapter(harness, emit_turn_lifecycle=True, **observing)
+    if observers:
+        io._cli_commands = cli_commands  # pylint: disable=protected-access
+        io._cli_permissions = cli_permissions  # pylint: disable=protected-access
     await io.start(context)
     if asks:
         await _apply_permission_mode(io, mode, provider_name)
@@ -970,7 +1196,12 @@ def _apply_codex_approval_policy(io: Any, mode: str) -> bool:
 
 
 async def _apply_permission_mode(io: Any, mode: str, provider_name: str = "claudecode") -> bool:
-    """Set the CLI's permission mode; return whether the CLI took it."""
+    """Set the CLI's permission mode; return whether the CLI was given it.
+
+    The Claude Code CLI refuses a mode it cannot run in, such as Auto on a
+    model without it; it then goes on in its own mode, which it names in the
+    turn's init message, and the turn runs.
+    """
     if provider_name == "codex":
         return _apply_codex_approval_policy(io, mode)
     client = _claude_sdk_client(io)
@@ -978,8 +1209,68 @@ async def _apply_permission_mode(io: Any, mode: str, provider_name: str = "claud
     if not callable(setter):
         logger.warning("External Harness permission mode %s could not be set: no SDK client", mode)
         return False
-    await setter(mode)
+    try:
+        await setter(mode)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logger.warning(
+            "The CLI did not take permission mode %s; it keeps its own mode: %s",
+            mode,
+            _visible_error(exc, "mode refused"),
+        )
     return True
+
+
+async def set_external_harness_permission_mode(adapter: Any, session_id: str, mode: str) -> bool:
+    """Set the permission mode of an External Harness session now; return whether its running CLI took it.
+
+    ``adapter`` is the session's adapter, or None when no harness of the
+    session runs. The mode is kept with the session's binding, so the
+    session's later turns run in it. A running CLI whose session asks before
+    a tool runs is given a mode that asks too at once, during a turn as well:
+    the Claude Code CLI then leaves Plan for that mode when the plan's
+    approval reaches it, since it leaves Plan only for the mode it was in
+    before Plan when it is still in Plan then. A change that switches the
+    asking on or off reaches the CLI with the session's next message that
+    names the mode, which restarts its harness.
+    """
+    binding = getattr(adapter, "_external_harness_binding", None) if adapter is not None else None
+    if not isinstance(binding, dict):
+        binding = load_persisted_external_harness_binding(session_id)
+    if not isinstance(binding, dict):
+        raise ValueError(_error_text("binding_missing"))
+    provider_name = str(binding.get("provider_name") or "")
+    modes = _PERMISSION_MODES.get(provider_name)
+    if modes is None:
+        raise ValueError(_error_text("permission_mode_unsupported"))
+    if not isinstance(mode, str) or mode not in modes:
+        raise ValueError(_error_text("invalid_permission_mode", mode=mode, modes=", ".join(modes)))
+    _store_permission_mode(session_id, mode)
+    io = getattr(adapter, "_external_harness", None) if adapter is not None else None
+    if io is None:
+        return False
+    unasked = _UNASKED_MODES[provider_name]
+    current_mode = getattr(adapter, "_external_harness_permission_mode", None)
+    if (current_mode or unasked) == unasked or mode == unasked:
+        return False
+    if not await _apply_permission_mode(io, mode, provider_name):
+        return False
+    adapter._external_harness_permission_mode = mode  # pylint: disable=protected-access
+    rails = _external_harness_rails(provider_name)
+    if rails is not None:
+        rails.set_permission_mode(session_id, mode)
+    return True
+
+
+def _expert_model(binding: Mapping[str, Any], provider_name: str) -> str:
+    """The model of the expert's manifest, or the value with which the CLI picks its own."""
+    configured = _merge_host_external_cli_config(provider_name, _runtime_config(binding["runtime"])).get("model")
+    name = configured.get("model") if isinstance(configured, Mapping) else None
+    return str(name) if isinstance(name, str) and name else _CLAUDE_DEFAULT_MODEL
+
+
+async def _apply_model(io: Any, model: str) -> None:
+    """Make the session's CLI run its next turns on ``model``."""
+    await io.harness.set_model(ModelSelection(model=model))
 
 
 _IMAGE_MIME_TYPES = {
@@ -1224,6 +1515,24 @@ def _requested_permission_mode(request: AgentRequest, provider_name: str) -> str
     return mode
 
 
+def _requested_model(request: AgentRequest) -> str | None:
+    """Return the model a chat.send asks for, validated: a name, "" for the expert's own, or None for no change."""
+    params = request.params if isinstance(request.params, dict) else {}
+    model = params.get("model")
+    if model is None:
+        return None
+    if not isinstance(model, str) or len(model) > _MAX_MODEL_NAME or any(char.isspace() for char in model):
+        raise ValueError(_error_text("invalid_model", limit=_MAX_MODEL_NAME))
+    return model
+
+
+def _stored_model(session_id: str) -> str | None:
+    """Return the model kept with the session's binding, if any."""
+    stored = get_session_metadata(session_id, cache_bust=True).get("session_runtime_binding")
+    model = stored.get("model") if isinstance(stored, dict) else None
+    return model if isinstance(model, str) and model else None
+
+
 def _stored_permission_mode(session_id: str, provider_name: str = "claudecode") -> str | None:
     """Return the permission mode kept with the session's binding, if any."""
     stored = get_session_metadata(session_id, cache_bust=True).get("session_runtime_binding")
@@ -1233,13 +1542,22 @@ def _stored_permission_mode(session_id: str, provider_name: str = "claudecode") 
 
 def _store_permission_mode(session_id: str, mode: str) -> None:
     """Keep the session's permission mode with its binding, for a later harness."""
+    _store_binding_value(session_id, "permission_mode", mode)
+
+
+def _store_model(session_id: str, model: str) -> None:
+    """Keep the session's model with its binding, for a later harness; "" for the expert's own."""
+    _store_binding_value(session_id, "model", model)
+
+
+def _store_binding_value(session_id: str, key: str, value: str) -> None:
     with _BINDING_LOCK:
         stored = get_session_metadata(session_id, cache_bust=True).get("session_runtime_binding")
         if not isinstance(stored, dict) or stored.get("kind") != _EXTERNAL_HARNESS_KIND:
             return
         update_session_metadata(
             session_id=session_id,
-            session_runtime_binding={**stored, "permission_mode": mode},
+            session_runtime_binding={**stored, key: value},
             touch_last_message_at=False,
             cache_bust=True,
             sync_write=True,
@@ -1875,14 +2193,24 @@ async def _ensure_external_harness(
     )
     provider_name = str(binding.get("provider_name") or "")
     requested_mode = _requested_permission_mode(request, provider_name)
+    requested_model = _requested_model(request)
     if existing is not None:
+        if existing.state is HarnessState.RUNNING:
+            # A running turn keeps its mode and its model; the request is answered as before.
+            return existing
         current_mode = getattr(adapter, "_external_harness_permission_mode", None)
-        if (
-            requested_mode is None
-            or requested_mode == current_mode
-            or existing.state is HarnessState.RUNNING
+        if requested_model is not None and requested_model != (
+            getattr(adapter, "_external_harness_model", None) or ""
         ):
-            # A running turn keeps its mode; the request is answered as before.
+            # The model first: whether the CLI can run in a mode depends on its model.
+            _store_model(session_id, requested_model)
+            await _apply_model(existing, requested_model or _expert_model(binding, provider_name))
+            adapter._external_harness_model = requested_model  # pylint: disable=protected-access
+            if requested_mode is None or requested_mode == current_mode:
+                if current_mode and current_mode != _UNASKED_MODES.get(provider_name):
+                    await _apply_permission_mode(existing, current_mode, provider_name)
+                return existing
+        if requested_mode is None or requested_mode == current_mode:
             return existing
         _store_permission_mode(session_id, requested_mode)
         unasked = _UNASKED_MODES[provider_name]
@@ -1897,11 +2225,15 @@ async def _ensure_external_harness(
         # Whether the session asks is fixed when its harness starts: restart it
         # in the new mode; the CLI session resumes from its checkpoint.
         await stop_external_harness(adapter)
-    elif requested_mode is not None:
-        _store_permission_mode(session_id, requested_mode)
+    else:
+        if requested_mode is not None:
+            _store_permission_mode(session_id, requested_mode)
+        if requested_model is not None:
+            _store_model(session_id, requested_model)
     session_mode = requested_mode
     if session_mode is None and provider_name in _PERMISSION_MODES:
         session_mode = _stored_permission_mode(session_id, provider_name)
+    session_model = requested_model if requested_model is not None else _stored_model(session_id)
     language_resolver = getattr(adapter, "_resolve_runtime_language", None)
     if callable(language_resolver):
         language = language_resolver()
@@ -1925,9 +2257,11 @@ async def _ensure_external_harness(
         cwd=await asyncio.to_thread(_external_workspace, adapter, session_id),
         env=dict(os.environ),
         **({"permission_mode": session_mode} if session_mode is not None else {}),
+        **({"model": session_model} if session_model else {}),
     )
     adapter._external_harness = io  # pylint: disable=protected-access
     adapter._external_harness_permission_mode = session_mode  # pylint: disable=protected-access
+    adapter._external_harness_model = session_model or ""  # pylint: disable=protected-access
     return io
 
 
@@ -2143,6 +2477,7 @@ async def process_external_harness_stream(
                 io, _binding_provider(adapter), request, query,
                 rails=rails, rail_session=rail_session, images=images,
             )
+        _begin_cli_permissions(io, request, getattr(adapter, "_external_harness_permission_mode", None))
     try:
         receipt = await io.send(query)
     except Exception as exc:
@@ -2234,6 +2569,8 @@ async def process_external_harness_stream(
                     io,
                     request.session_id,
                 )
+                await _persist_cli_commands(io, request.session_id)
+                await _persist_cli_permissions(io, request.session_id)
                 reply = payload.get("final_output")
                 await _end_rail_turn(
                     rails,

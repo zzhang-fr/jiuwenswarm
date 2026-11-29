@@ -6506,6 +6506,12 @@ class JiuWenSwarm:
             return None
         return getter(session_id)
 
+    def get_external_harness_session_adapter(self, session_id: str | None):
+        """Return the adapter that runs the External Harness session ``session_id``, if any."""
+        adapter = self._adapter
+        getter = getattr(adapter, "get_external_harness_session_adapter", None) if adapter is not None else None
+        return getter(session_id) if callable(getter) else None
+
     async def ensure_live_session_instance(self, session_id: str | None):
         """Start the session-scoped adapter if needed and return its DeepAgent.
 

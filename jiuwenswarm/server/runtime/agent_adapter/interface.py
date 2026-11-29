@@ -5295,12 +5295,61 @@ class JiuWenSwarm:
                     await _persist_team_member_pending_final(member_key)
             return True
 
+        # The supplemental inputs this stream has written, by input_request_id.
+        written_input_ids: set[str] = set()
+        # The supplemental inputs the producer took from the adapter and the
+        # history has not yet written, in order. The stream owns each one from
+        # the moment it leaves the adapter, so one held in a blocked queue put
+        # or between the consumer's dequeue and its write is not lost.
+        unwritten_inputs: dict[str, dict[str, Any]] = {}
+
+        def _own_input_boundary(chunk: Any) -> None:
+            payload = getattr(chunk, "payload", None)
+            if isinstance(payload, dict) and payload.get("event_type") == "chat.input_received":
+                unwritten_inputs.setdefault(str(payload.get("input_request_id") or id(payload)), payload)
+
         async def _persist_input_boundary(payload: dict[str, Any]) -> None:
             # Flush BEFORE writing the user. This is the same ordered boundary
             # the browser receives, so reload cannot merge old/new answers.
             await _persist_pending_final_text(completed_at=payload["timestamp"] / 1000)
             await _persist_pending_reasoning()
             await _persist_team_member_pending_final(completed_at=payload["timestamp"] / 1000)
+            await _write_input_boundary_record(payload)
+
+        async def _write_input_boundary_record(payload: dict[str, Any]) -> None:
+            """Write one supplemental input to the history, once per input_request_id.
+
+            The stream keeps owning the input until the write has finished, and
+            counts it as written only then. A cancellation that arrives while
+            the write runs waits for it, so a record is neither lost before
+            its commit nor written twice after it; the cancellation is raised
+            once the write has ended.
+            """
+            input_id = str(payload.get("input_request_id") or "")
+            owner_key = input_id or str(id(payload))
+            if input_id and input_id in written_input_ids:
+                unwritten_inputs.pop(owner_key, None)
+                return
+            write = asyncio.ensure_future(_append_input_boundary_record(payload))
+            cancelled: asyncio.CancelledError | None = None
+            while not write.done():
+                try:
+                    await asyncio.wait({write})
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            if write.cancelled():
+                raise cancelled or asyncio.CancelledError()
+            error = write.exception()
+            if error is None:
+                if input_id:
+                    written_input_ids.add(input_id)
+                unwritten_inputs.pop(owner_key, None)
+            if cancelled is not None:
+                raise cancelled from error
+            if error is not None:
+                raise error
+
+        async def _append_input_boundary_record(payload: dict[str, Any]) -> None:
             await _run_history_io(
                 append_history_record,
                 session_id=session_id,
@@ -5322,6 +5371,33 @@ class JiuWenSwarm:
                 mode=request.params.get("mode", "unknown"),
             )
 
+        async def _persist_undelivered_input_boundaries() -> None:
+            """Write the supplemental inputs this stream accepted but did not deliver.
+
+            A disconnect or a Stop closes the stream with ``chat.input_received``
+            events taken from the adapter and not yet written (queued here, held
+            in a producer's blocked put, or dequeued and not yet written), or
+            with steers still held by the adapter. They are written as that
+            event writes them, without the pending answer: a cut-off answer
+            stays out of the history.
+            """
+            undelivered: list[dict[str, Any]] = list(unwritten_inputs.values())
+            from jiuwenswarm.server.runtime.agent_adapter.external_harness_helpers import (
+                take_undelivered_input_boundaries,
+            )
+
+            undelivered.extend(take_undelivered_input_boundaries(adapter, rid))
+            for payload in undelivered:
+                try:
+                    await _write_input_boundary_record(payload)
+                except Exception:
+                    logger.warning(
+                        "[JiuWenSwarm] supplemental input not written to history: request_id=%s input=%s",
+                        rid,
+                        payload.get("input_request_id"),
+                        exc_info=True,
+                    )
+
         async def run_stream_task():
             nonlocal producer_cancellation
             logger.info("[JiuWenSwarm] run_stream_task started: request_id=%s session_id=%s", rid, session_id)
@@ -5338,6 +5414,7 @@ class JiuWenSwarm:
                             "[JiuWenSwarm] run_stream_task chunk #%s: request_id=%s event_type=%s",
                             _put_count, rid, _et,
                         )
+                    _own_input_boundary(chunk)
                     await stream_queue.put(("chunk", chunk))
             except asyncio.CancelledError as exc:
                 producer_cancellation = exc
@@ -6278,6 +6355,7 @@ class JiuWenSwarm:
                         rid,
                         exc_info=True,
                     )
+                await _persist_undelivered_input_boundaries()
 
         # A producer may cancel itself without the outer WebSocket consumer
         # being cancelled.  Keep that terminal state out of the bounded queue

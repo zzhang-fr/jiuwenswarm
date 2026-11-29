@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import os
+import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -330,10 +332,15 @@ async def load_persisted_external_harness_binding(
 
 
 def _session_workspace(session_id: str) -> Path:
-    """Return the working folder an External Harness of the session runs in."""
+    """Return the working folder an External Harness of the session runs in.
+
+    A session that works in a linked worktree of its project runs in that
+    worktree (``_existing_session_worktree``).
+    """
     project_dir = get_session_metadata(session_id, cache_bust=True).get("project_dir")
     if isinstance(project_dir, str) and project_dir.strip():
-        return Path(project_dir.strip()).expanduser().resolve(strict=False)
+        project = Path(project_dir.strip()).expanduser().resolve(strict=False)
+        return _existing_session_worktree(project, session_id) or project
     return get_default_project_session_workspace_dir(session_id).resolve(strict=False)
 
 
@@ -1138,8 +1145,178 @@ def _visible_error(error: object, fallback: str) -> str:
     return message or fallback
 
 
+_GIT_PROBE_TIMEOUT_SEC = 10.0
+_GIT_WORKTREE_ADD_TIMEOUT_SEC = 120.0
+
+
+def _run_project_git(
+    project: Path, args: list[str], timeout: float
+) -> subprocess.CompletedProcess[str]:
+    """Run git in ``project`` without a shell, stdin or Swarm's ``GIT_*`` variables.
+
+    Messages are in English (``LC_ALL=C``) so that callers can read them, and
+    output is decoded as UTF-8 with replacement. A missing git, a git that
+    cannot start and a git that runs past ``timeout`` raise ``ValueError``.
+    """
+    git = shutil.which("git")
+    if git is None:
+        raise ValueError("project_worktree needs git, and git was not found on PATH")
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment["LC_ALL"] = "C"
+    try:
+        return subprocess.run(
+            [git, "-C", str(project), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=environment,
+            timeout=timeout,
+            shell=False,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(
+            f"git {args[0]} did not finish within {timeout:g} s in {project}"
+        ) from error
+    except OSError as error:
+        raise ValueError(f"git could not be run: {error}") from error
+
+
+def _discard_worktree(project: Path, folder: Path) -> None:
+    """Remove a worktree that ``git worktree add`` left unfinished, as far as git can."""
+    for args in (["worktree", "remove", "--force", str(folder)], ["worktree", "prune"]):
+        try:
+            _run_project_git(project, args, _GIT_PROBE_TIMEOUT_SEC)
+        except ValueError as error:
+            logger.warning("External Harness worktree cleanup failed: %s", error)
+
+
+def _containing_checkout(folder: Path) -> Path:
+    """The checkout that holds ``folder``: the nearest folder upwards with a ``.git``.
+
+    This is how ``git -C folder`` finds its repository, which makes the
+    session's worktree, so a project folder inside a checkout belongs to that
+    checkout. ``folder`` itself when no folder above it has a ``.git``.
+    """
+    for candidate in (folder, *folder.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return folder
+
+
+def _git_common_dir(folder: Path) -> Path | None:
+    """The shared Git directory of the repository ``folder`` is a checkout of, read from files.
+
+    A main checkout's ``.git`` is that directory. A linked worktree's ``.git``
+    is a file naming its own Git directory, whose ``commondir`` file names the
+    shared one. None when ``folder`` is no checkout.
+    """
+    dotgit = folder / ".git"
+    try:
+        if dotgit.is_dir():
+            return dotgit.resolve(strict=False)
+        pointer = dotgit.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not pointer.startswith("gitdir:"):
+        return None
+    gitdir = Path(pointer[len("gitdir:"):].strip())
+    if not gitdir.is_absolute():
+        gitdir = folder / gitdir
+    try:
+        common = (gitdir / "commondir").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return gitdir.resolve(strict=False)
+    shared = Path(common)
+    return (shared if shared.is_absolute() else gitdir / shared).resolve(strict=False)
+
+
+def _existing_session_worktree(project: Path, session_id: str) -> Path | None:
+    """The session's worktree of ``project`` if one was made, read without running git.
+
+    The worktree is the session's own workspace folder, so it is the record that
+    the session works in a worktree: a later start or a copy of the session finds
+    it even when the request does not ask for ``project_worktree`` again. It
+    belongs to ``project`` when both share one Git directory, also when the
+    project is itself a linked worktree or a folder inside a checkout. None
+    when the folder holds no worktree.
+
+    Raises:
+        ValueError: The folder holds a worktree of another repository; the
+            session is not moved to the project's shared checkout.
+    """
+    folder = get_default_project_session_workspace_dir(session_id).resolve(strict=False)
+    if not (folder / ".git").is_file():
+        return None
+    shared = _git_common_dir(folder)
+    if shared is None:
+        return None
+    if shared != _git_common_dir(_containing_checkout(project)):
+        raise ValueError(
+            f"the session folder {folder} holds a worktree of another repository than {project}"
+        )
+    return folder
+
+
+def _session_worktree(project: Path, session_id: str) -> Path:
+    """The session's linked Git worktree of ``project``, made on first use.
+
+    The worktree is the session's own workspace folder, checked out detached at
+    the project's ``HEAD``, so that the session's changes and commits stay out
+    of the project's working tree. A project that is not a Git repository is
+    used as it is. Every other case that keeps the session from its own
+    worktree raises ``ValueError``: git is missing, fails or times out, the
+    repository has no commit, or the session folder holds other files.
+
+    The function blocks while git runs; async callers run it in a thread.
+    """
+    folder = get_default_project_session_workspace_dir(session_id).resolve(strict=False)
+    if (folder / ".git").exists():
+        return folder
+    probe = _run_project_git(project, ["rev-parse", "--git-dir"], _GIT_PROBE_TIMEOUT_SEC)
+    if probe.returncode != 0:
+        if "not a git repository" in probe.stderr.lower():
+            logger.info(
+                "External Harness project %s is not a Git repository; no worktree is made",
+                project,
+            )
+            return project
+        raise ValueError(f"git cannot read the project {project}: {probe.stderr.strip()[:500]}")
+    head = _run_project_git(
+        project, ["rev-parse", "--verify", "--quiet", "HEAD"], _GIT_PROBE_TIMEOUT_SEC
+    )
+    if head.returncode != 0:
+        raise ValueError(f"the project {project} has no commit yet; a worktree needs one")
+    if folder.exists() and any(folder.iterdir()):
+        raise ValueError(f"the session folder {folder} is not empty; it cannot hold a worktree")
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    # A registration left by a worktree folder that was deleted would make `add` refuse the folder.
+    _run_project_git(project, ["worktree", "prune"], _GIT_PROBE_TIMEOUT_SEC)
+    try:
+        made = _run_project_git(
+            project,
+            ["worktree", "add", "--detach", str(folder), "HEAD"],
+            _GIT_WORKTREE_ADD_TIMEOUT_SEC,
+        )
+    except ValueError:
+        _discard_worktree(project, folder)
+        raise
+    if made.returncode != 0:
+        _discard_worktree(project, folder)
+        raise ValueError(f"git worktree add failed: {made.stderr.strip()[:500]}")
+    return folder
+
+
 def _bind_external_workspace(adapter: Any, inputs: dict[str, Any]) -> None:
-    """Adopt the conversation project once; an existing session root stays put."""
+    """Adopt the conversation project once; an existing session root stays put.
+
+    A request with ``project_worktree`` asks for the session to work in a
+    linked worktree of its project (``_external_workspace``).
+    """
+    if inputs.get("project_worktree") is True:
+        adapter._project_worktree = True  # pylint: disable=protected-access
     if str(getattr(adapter, "_project_dir", "") or "").strip():
         return
     project_dir = inputs.get("project_dir")
@@ -1153,7 +1330,12 @@ def _bind_external_workspace(adapter: Any, inputs: dict[str, Any]) -> None:
 def _external_workspace(adapter: Any, session_id: str) -> Path:
     project_dir = str(getattr(adapter, "_project_dir", "") or "").strip()
     if project_dir:
-        return Path(project_dir).expanduser().resolve(strict=False)
+        project = Path(project_dir).expanduser().resolve(strict=False)
+        if getattr(adapter, "_project_worktree", False) is True:
+            return _session_worktree(project, session_id)
+        # A session that works in a worktree stays there, also when the
+        # request does not ask for it again, as after a restart.
+        return _existing_session_worktree(project, session_id) or project
     return get_default_project_session_workspace_dir(session_id).resolve(strict=False)
 
 
@@ -1192,7 +1374,8 @@ async def _ensure_external_harness(
         runtime=binding["runtime"],
         package_path=binding["package_path"],
         language=str(language),
-        cwd=_external_workspace(adapter, session_id),
+        # Making a session worktree runs git, which must not block the event loop.
+        cwd=await asyncio.to_thread(_external_workspace, adapter, session_id),
         env=dict(os.environ),
     )
     adapter._external_harness = io  # pylint: disable=protected-access

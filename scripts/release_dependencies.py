@@ -15,6 +15,9 @@ _OFFICIAL_REPOSITORIES = {
     "openjiuwen": {
         "https://gitcode.com/openJiuwen/agent-core.git",
         "https://github.com/openJiuwen-ai/agent-core.git",
+        # The 0.1.0 fork pins agent-core's fork/0.1.0, which carries the fork's
+        # agent-core commits until upstream merges them.
+        "https://github.com/zzhang-fr/agent-core.git",
     },
     "agent-gateway": {
         "https://gitcode.com/openJiuwen/agent-gateway.git",

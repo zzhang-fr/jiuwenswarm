@@ -43,6 +43,11 @@ def test_repository_dependencies_pass_the_release_gate():
     validate_release_dependencies(ROOT)
 
 
+def test_release_accepts_the_forks_agent_core(tmp_path):
+    _project(tmp_path, "https://github.com/zzhang-fr/agent-core.git")
+    validate_release_dependencies(tmp_path)
+
+
 def _project(root: Path, repository: str = OFFICIAL) -> None:
     requirement = f"openjiuwen @ git+{repository}@{REVISION}"
     (root / "pyproject.toml").write_text(

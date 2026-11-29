@@ -43,6 +43,19 @@ def test_repository_dependencies_pass_the_release_gate():
     validate_release_dependencies(ROOT)
 
 
+def test_release_accepts_the_forks_agent_gateway(tmp_path):
+    _project(tmp_path)
+    pyproject = tmp_path / "pyproject.toml"
+    gateway = f"agent-gateway @ git+https://github.com/zzhang-fr/agent-gateway.git@{REVISION}"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace(
+            "dependencies = [", f"dependencies = [{json.dumps(gateway)}, ", 1,
+        ),
+        encoding="utf-8",
+    )
+    validate_release_dependencies(tmp_path)
+
+
 def test_release_accepts_the_forks_agent_core(tmp_path):
     _project(tmp_path, "https://github.com/zzhang-fr/agent-core.git")
     validate_release_dependencies(tmp_path)

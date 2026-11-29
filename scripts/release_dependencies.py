@@ -22,6 +22,9 @@ _OFFICIAL_REPOSITORIES = {
     "agent-gateway": {
         "https://gitcode.com/openJiuwen/agent-gateway.git",
         "https://github.com/openJiuwen-ai/agent-gateway.git",
+        # The 0.1.0 fork pins agent-gateway's fork/0.1.0, which carries the fork's
+        # agent-gateway commits until upstream merges them.
+        "https://github.com/zzhang-fr/agent-gateway.git",
     },
 }
 

@@ -65,7 +65,7 @@ def _image_mime_type(data: bytes) -> str:
     return mime_type
 
 
-def _resolve_image(item: Mapping[str, Any], upload_dir: Path) -> dict[str, Any]:
+def _resolve_image(item: Mapping[str, Any], upload_dir: Path, keep_bytes: bool = False) -> dict[str, Any]:
     raw = Path(item["path"])
     if not raw.is_absolute() or ".." in raw.parts or not _same_path(raw.parent, upload_dir):
         raise ValueError("steer image path is outside the current session uploads")
@@ -97,14 +97,24 @@ def _resolve_image(item: Mapping[str, Any], upload_dir: Path) -> dict[str, Any]:
         info.st_dev, info.st_ino, len(data), info.st_mtime_ns,
     ):
         raise ValueError("steer image changed during validation; upload it again")
-    return {
+    resolved = {
         "type": "image", "path": str(raw), "filename": raw.name,
         "mime_type": mime_type, "size_bytes": len(data),
     }
+    if keep_bytes:
+        # The bytes that passed the checks, for a caller that must not read the path again.
+        resolved["data"] = data
+    return resolved
 
 
-def resolve_steer_image_references(params: Mapping[str, Any], session_id: str | None) -> list[dict[str, Any]]:
+def resolve_steer_image_references(
+    params: Mapping[str, Any], session_id: str | None, *, keep_bytes: bool = False,
+) -> list[dict[str, Any]]:
     """Validate and canonicalize uploaded images; call off the async event loop.
+
+    With ``keep_bytes`` each image also carries ``data``, the bytes that were
+    checked, so that a caller hands on those bytes and not what the path holds
+    later.
 
     Only ordinary files directly under this session's uploads are eligible.
     Client filenames and MIME types are checked; file sizes come from disk.
@@ -120,7 +130,7 @@ def resolve_steer_image_references(params: Mapping[str, Any], session_id: str | 
     try:
         session_info = _checked_stat(session_dir, directory=True)
         upload_info = _checked_stat(upload_dir, directory=True)
-        images = [_resolve_image(item, upload_dir) for item in references]
+        images = [_resolve_image(item, upload_dir, keep_bytes) for item in references]
         for directory, original in ((session_dir, session_info), (upload_dir, upload_info)):
             current = _checked_stat(directory, directory=True)
             if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):

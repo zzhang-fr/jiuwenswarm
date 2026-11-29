@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -981,6 +982,228 @@ async def _apply_permission_mode(io: Any, mode: str, provider_name: str = "claud
     return True
 
 
+_IMAGE_MIME_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
+
+
+def _rendered_envelope(rendered: str) -> dict[str, Any] | None:
+    """Return the JSON envelope a rendered user turn ends with, or None."""
+    decoder = json.JSONDecoder()
+    start = rendered.find("{")
+    while start >= 0:
+        try:
+            value, end = decoder.raw_decode(rendered, start)
+        except json.JSONDecodeError:
+            value, end = None, -1
+        if isinstance(value, dict) and not rendered[end:].strip():
+            return value
+        start = rendered.find("{", start + 1)
+    return None
+
+
+async def _uploaded_images(request: AgentRequest) -> list[dict[str, Any]]:
+    """The pictures a chat.send attached, checked as a steer's images are, off the event loop.
+
+    Each one must be an ordinary file directly in this session's uploads, no
+    link, a real PNG, JPEG, WebP or GIF image of at most 10 MiB whose type
+    matches its name (``resolve_steer_image_references``).
+
+    Raises:
+        ValueError: A picture is not such an upload.
+    """
+    params = request.params if isinstance(request.params, dict) else {}
+    files = params.get("files") if isinstance(params.get("files"), dict) else {}
+    references = []
+    for image in files.get("uploaded_images") or []:
+        path = image.get("path") if isinstance(image, dict) else None
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("an uploaded image has no path")
+        mime_type = str(image.get("mime_type") or "") or _IMAGE_MIME_TYPES.get(Path(path).suffix.lower(), "")
+        references.append({"type": "image", "path": path, "filename": Path(path).name, "mime_type": mime_type})
+    if not references:
+        return []
+    from jiuwenswarm.server.runtime.attachments import steer_images
+
+    return await asyncio.to_thread(
+        steer_images.resolve_steer_image_references,
+        {"media_items": references},
+        request.session_id,
+        keep_bytes=True,
+    )
+
+
+def _person_input_items(
+    request: AgentRequest, rendered: Any, images: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Return the person's message as sent, for the CLI, or None to send the rendered turn.
+
+    The pictures the person attached come first (``images``, already checked by
+    ``_uploaded_images``), then the words exactly as typed, then Swarm's own
+    fields of the message (the rendered envelope less its ``content``) as a
+    text of their own. Only a turn whose envelope holds the words unchanged is
+    given this way: a command Swarm rewrote, a client event or a resumed
+    interaction keeps its rendered form.
+    """
+    if not isinstance(rendered, str):
+        return None
+    params = request.params if isinstance(request.params, dict) else {}
+    words = params.get("content") or params.get("query")
+    if not isinstance(words, str) or not words.strip():
+        return None
+    envelope = _rendered_envelope(rendered)
+    if envelope is None or envelope.get("content") != words:
+        return None
+    items: list[dict[str, Any]] = [
+        {"type": "image", "path": image["path"], "mime_type": image["mime_type"], "data": image["data"]}
+        for image in images or ()
+    ]
+    context = {key: value for key, value in envelope.items() if key != "content"}
+    items.append({"type": "text", "text": words})
+    items.append({"type": "text", "text": json.dumps(context, ensure_ascii=False)})
+    return items
+
+
+def _codex_wire_items(items: list[dict[str, Any]], snapshots: Path) -> list[dict[str, Any]]:
+    """Codex's input items; each picture is a private copy of the bytes that were checked.
+
+    Codex reads a picture from a path while its turn runs, so it gets a file
+    this session owns in ``snapshots`` (mode 0600, a new name each time),
+    written from the checked bytes, and not the upload, which may change.
+    """
+    wire: list[dict[str, Any]] = []
+    for item in items:
+        if item["type"] != "image":
+            wire.append({"type": "text", "text": item["text"]})
+            continue
+        suffix = Path(item["path"]).suffix.lower()
+        path = snapshots / f"{uuid.uuid4().hex}{suffix}"
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(item["data"])
+        wire.append({"type": "localImage", "path": str(path)})
+    return wire
+
+
+def _claude_content_blocks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    import base64
+
+    blocks: list[dict[str, Any]] = []
+    for item in items:
+        if item["type"] == "image":
+            # The bytes that were checked; the upload's path is not read again.
+            data = base64.b64encode(item["data"]).decode("ascii")
+            blocks.append({
+                "type": "image",
+                "source": {"type": "base64", "media_type": item["mime_type"], "data": data},
+            })
+        else:
+            blocks.append({"type": "text", "text": item["text"]})
+    return blocks
+
+
+def _person_inputs(io: Any, provider_name: str) -> dict[str, list[dict[str, Any]]] | None:
+    """Return the session's inputs waiting to reach the CLI as sent, keyed by their rendered text.
+
+    The providers send a turn's input to the CLI as one text. Until they take
+    structured input, the input is replaced where the provider hands it to its
+    SDK client, reached through private attributes as for the permission mode:
+    Codex's App Server client (``turn_start``, ``turn_steer``), Claude Code's
+    ``_submit``. Returns None when the provider offers neither.
+    """
+    held = getattr(io, "_person_inputs", None)
+    if isinstance(held, dict):
+        return held
+    held = {}
+    if provider_name == "codex":
+        client = _codex_app_client(io)
+        turn_start = getattr(client, "turn_start", None)
+        turn_steer = getattr(client, "turn_steer", None)
+        if not callable(turn_start) or not callable(turn_steer):
+            return None
+
+        # The session's picture copies; removed with the session's harness.
+        snapshots = tempfile.TemporaryDirectory(prefix="swarm-eh-images-")
+        io._person_input_snapshots = snapshots  # pylint: disable=protected-access
+
+        async def _as_sent(input_items: Any) -> Any:
+            if isinstance(input_items, list) and len(input_items) == 1 and isinstance(input_items[0], dict):
+                items = held.pop(str(input_items[0].get("text")), None)
+                if items is not None:
+                    return await asyncio.to_thread(_codex_wire_items, items, Path(snapshots.name))
+            return input_items
+
+        async def _turn_start(thread_id: str, input_items: Any, params: Any = None) -> Any:
+            return await turn_start(thread_id, await _as_sent(input_items), params)
+
+        async def _turn_steer(thread_id: str, expected_turn_id: str, input_items: Any) -> Any:
+            return await turn_steer(thread_id, expected_turn_id, await _as_sent(input_items))
+
+        policy = getattr(turn_start, "session_approval_policy", None)
+        if policy is not None:
+            _turn_start.session_approval_policy = policy  # type: ignore[attr-defined]
+        client.turn_start = _turn_start
+        client.turn_steer = _turn_steer
+    elif provider_name == "claudecode":
+        harness = getattr(io, "_harness", None)
+        submit = getattr(harness, "_submit", None)
+        if not callable(submit):
+            return None
+
+        async def _submit(client: Any, *, message_id: str, text: Any) -> Any:
+            items = held.pop(text, None) if isinstance(text, str) else None
+            if items is not None:
+                # The pictures are checked uploads of at most 10 MiB; reading them
+                # still blocks, so it runs off the event loop.
+                text = await asyncio.to_thread(_claude_content_blocks, items)
+            return await submit(client, message_id=message_id, text=text)
+
+        harness._submit = _submit  # pylint: disable=protected-access
+    else:
+        return None
+    io._person_inputs = held  # pylint: disable=protected-access
+    return held
+
+
+def _binding_provider(adapter: Any) -> str:
+    binding = getattr(adapter, "_external_harness_binding", None)
+    return str(binding.get("provider_name") or "") if isinstance(binding, dict) else ""
+
+
+def _offer_person_input(
+    io: Any,
+    provider_name: str,
+    request: AgentRequest,
+    query: Any,
+    *,
+    rails: Any = None,
+    rail_session: str = "",
+    images: list[dict[str, Any]] | None = None,
+) -> None:
+    """Have the CLI receive the person's message as sent in place of the rendered ``query``.
+
+    With ``rails``, the turn's ``UserPromptSubmit`` hook carries Swarm's own
+    fields of the message as added context of the turn, so the message itself
+    holds the pictures and the words alone; otherwise the fields follow the
+    words as a text of their own.
+    """
+    items = _person_input_items(request, query, images)
+    if items is None:
+        return
+    held = _person_inputs(io, provider_name)
+    if held is None:
+        logger.warning("External Harness input goes as rendered text: the %s provider offers no client", provider_name)
+        return
+    if rails is not None:
+        fields = items.pop()
+        rails.add_turn_context(rail_session, fields["text"])
+    held[query] = items
+
+
 def _requested_permission_mode(request: AgentRequest, provider_name: str) -> str | None:
     """Return the permission mode a chat.send asks for, validated."""
     params = request.params if isinstance(request.params, dict) else {}
@@ -1367,6 +1590,9 @@ async def steer_external_harness(
             # The turn ended while the images were checked.
             ended = True
         else:
+            if not images:
+                # A steer with images already reaches the provider as structured input.
+                _offer_person_input(io, _binding_provider(adapter), request, query)
             try:
                 await io.harness.send(_steer_content(query, images), mode=DeliveryMode.STEER)
             except HarnessStateError:
@@ -1902,6 +2128,21 @@ async def process_external_harness_stream(
             )
             return
 
+    if not resume:
+        try:
+            images = await _uploaded_images(request)
+        except ValueError as exc:
+            # The turn goes as rendered: the CLI reads the files itself, under its own permissions.
+            logger.warning(
+                "External Harness pictures of session %s are not given as images: %s",
+                request.session_id,
+                _visible_error(exc, "invalid upload"),
+            )
+        else:
+            _offer_person_input(
+                io, _binding_provider(adapter), request, query,
+                rails=rails, rail_session=rail_session, images=images,
+            )
     try:
         receipt = await io.send(query)
     except Exception as exc:

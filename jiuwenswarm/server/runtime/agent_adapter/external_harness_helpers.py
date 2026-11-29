@@ -9,6 +9,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -1029,7 +1030,10 @@ async def _uploaded_images(request: AgentRequest) -> list[dict[str, Any]]:
     from jiuwenswarm.server.runtime.attachments import steer_images
 
     return await asyncio.to_thread(
-        steer_images.resolve_steer_image_references, {"media_items": references}, request.session_id
+        steer_images.resolve_steer_image_references,
+        {"media_items": references},
+        request.session_id,
+        keep_bytes=True,
     )
 
 
@@ -1055,7 +1059,8 @@ def _person_input_items(
     if envelope is None or envelope.get("content") != words:
         return None
     items: list[dict[str, Any]] = [
-        {"type": "image", "path": image["path"], "mime_type": image["mime_type"]} for image in images or ()
+        {"type": "image", "path": image["path"], "mime_type": image["mime_type"], "data": image["data"]}
+        for image in images or ()
     ]
     context = {key: value for key, value in envelope.items() if key != "content"}
     items.append({"type": "text", "text": words})
@@ -1063,12 +1068,25 @@ def _person_input_items(
     return items
 
 
-def _codex_wire_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [
-        {"type": "localImage", "path": item["path"]} if item["type"] == "image"
-        else {"type": "text", "text": item["text"]}
-        for item in items
-    ]
+def _codex_wire_items(items: list[dict[str, Any]], snapshots: Path) -> list[dict[str, Any]]:
+    """Codex's input items; each picture is a private copy of the bytes that were checked.
+
+    Codex reads a picture from a path while its turn runs, so it gets a file
+    this session owns in ``snapshots`` (mode 0600, a new name each time),
+    written from the checked bytes, and not the upload, which may change.
+    """
+    wire: list[dict[str, Any]] = []
+    for item in items:
+        if item["type"] != "image":
+            wire.append({"type": "text", "text": item["text"]})
+            continue
+        suffix = Path(item["path"]).suffix.lower()
+        path = snapshots / f"{uuid.uuid4().hex}{suffix}"
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(item["data"])
+        wire.append({"type": "localImage", "path": str(path)})
+    return wire
 
 
 def _claude_content_blocks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1077,7 +1095,8 @@ def _claude_content_blocks(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     for item in items:
         if item["type"] == "image":
-            data = base64.b64encode(Path(item["path"]).read_bytes()).decode("ascii")
+            # The bytes that were checked; the upload's path is not read again.
+            data = base64.b64encode(item["data"]).decode("ascii")
             blocks.append({
                 "type": "image",
                 "source": {"type": "base64", "media_type": item["mime_type"], "data": data},
@@ -1107,18 +1126,22 @@ def _person_inputs(io: Any, provider_name: str) -> dict[str, list[dict[str, Any]
         if not callable(turn_start) or not callable(turn_steer):
             return None
 
-        def _as_sent(input_items: Any) -> Any:
+        # The session's picture copies; removed with the session's harness.
+        snapshots = tempfile.TemporaryDirectory(prefix="swarm-eh-images-")
+        io._person_input_snapshots = snapshots  # pylint: disable=protected-access
+
+        async def _as_sent(input_items: Any) -> Any:
             if isinstance(input_items, list) and len(input_items) == 1 and isinstance(input_items[0], dict):
                 items = held.pop(str(input_items[0].get("text")), None)
                 if items is not None:
-                    return _codex_wire_items(items)
+                    return await asyncio.to_thread(_codex_wire_items, items, Path(snapshots.name))
             return input_items
 
         async def _turn_start(thread_id: str, input_items: Any, params: Any = None) -> Any:
-            return await turn_start(thread_id, _as_sent(input_items), params)
+            return await turn_start(thread_id, await _as_sent(input_items), params)
 
         async def _turn_steer(thread_id: str, expected_turn_id: str, input_items: Any) -> Any:
-            return await turn_steer(thread_id, expected_turn_id, _as_sent(input_items))
+            return await turn_steer(thread_id, expected_turn_id, await _as_sent(input_items))
 
         policy = getattr(turn_start, "session_approval_policy", None)
         if policy is not None:

@@ -60,7 +60,7 @@ async def test_the_message_is_its_pictures_then_its_words_then_swarms_fields(pic
     request = _request(WORDS, files={"uploaded_images": [{"path": picture, "mime_type": "image/png"}]})
     items = helpers._person_input_items(request, _rendered(WORDS), await _checked(request))
     assert items is not None
-    assert items[0] == {"type": "image", "path": picture, "mime_type": "image/png"}
+    assert items[0] == {"type": "image", "path": picture, "mime_type": "image/png", "data": PNG}
     assert items[1] == {"type": "text", "text": WORDS}
     context = json.loads(items[2]["text"])
     assert "content" not in context and context["source"] == "web"
@@ -91,8 +91,14 @@ async def test_a_codex_turn_and_steer_carry_the_message_as_sent(picture: str) ->
     request = _request(WORDS, files={"uploaded_images": [{"path": picture}]})
     helpers._offer_person_input(io, "codex", request, rendered, images=await _checked(request))
 
+    # The upload changes after it was checked; Codex gets a private copy of the checked bytes.
+    Path(picture).write_bytes(b"changed after the check")
     await client.turn_start("t1", [{"type": "text", "text": rendered}], None)
-    assert sent[0][1][:2] == [{"type": "localImage", "path": picture}, {"type": "text", "text": WORDS}]
+    image, words = sent[0][1][:2]
+    assert image["type"] == "localImage" and image["path"] != picture
+    assert Path(image["path"]).read_bytes() == PNG
+    assert oct(Path(image["path"]).stat().st_mode & 0o777) == "0o600"
+    assert words == {"type": "text", "text": WORDS}
     assert client.turn_start.session_approval_policy == {"mode": "untrusted"}
 
     steer = _rendered("Also add the word BANANA to your reply.")
@@ -115,6 +121,8 @@ async def test_a_claude_code_turn_carries_image_and_text_blocks(picture: str) ->
     rendered = _rendered(WORDS)
     request = _request(WORDS, files={"uploaded_images": [{"path": picture}]})
     helpers._offer_person_input(io, "claudecode", request, rendered, images=await _checked(request))
+    # The upload changes after it was checked; Claude Code gets the checked bytes.
+    Path(picture).write_bytes(b"changed after the check")
     await io._harness._submit(object(), message_id="m1", text=rendered)
     blocks = submitted[0]
     assert blocks[0]["type"] == "image"

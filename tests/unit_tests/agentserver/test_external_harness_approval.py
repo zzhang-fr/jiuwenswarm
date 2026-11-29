@@ -529,6 +529,117 @@ async def test_a_model_that_is_no_name_is_refused(metadata: dict[str, Any]) -> N
             await external_harness_helpers._ensure_external_harness(_adapter(), _request(model=model))
 
 
+def _selecting_cli(calls: list[Any]) -> SimpleNamespace:
+    async def _set_model(selection: Any) -> None:
+        calls.append((selection.model, selection.effort))
+
+    return SimpleNamespace(state=HarnessState.IDLE, harness=SimpleNamespace(set_model=_set_model), stop=AsyncMock())
+
+
+@pytest.mark.asyncio
+async def test_chat_send_sets_the_sessions_effort_and_a_later_harness_starts_on_it(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    started: list[dict[str, Any]] = []
+
+    async def _start_harness(**kwargs: Any) -> Any:
+        started.append(kwargs)
+        return SimpleNamespace(state=HarnessState.IDLE)
+
+    monkeypatch.setattr(external_harness_helpers, "start_external_harness", _start_harness)
+
+    adapter = _adapter(provider_name="codex")
+    await external_harness_helpers._ensure_external_harness(adapter, _request(effort="high"))
+    assert started[0]["effort"] == "high"
+    assert metadata["session_runtime_binding"]["effort"] == "high"
+    assert adapter._external_harness_effort == "high"  # pylint: disable=protected-access
+
+    await external_harness_helpers._ensure_external_harness(_adapter(provider_name="codex"), _request())
+    assert started[1]["effort"] == "high"
+
+    await external_harness_helpers._ensure_external_harness(_adapter(provider_name="codex"), _request(effort=""))
+    assert "effort" not in started[2]
+    assert metadata["session_runtime_binding"]["effort"] == ""
+
+
+@pytest.mark.asyncio
+async def test_an_effort_change_is_set_on_the_idle_cli(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    calls: list[Any] = []
+    io = _selecting_cli(calls)
+    monkeypatch.setattr(external_harness_helpers, "start_external_harness", AsyncMock())
+    adapter = _adapter(provider_name="codex", _external_harness_model="", _external_harness_effort="")
+    adapter._external_harness = io  # pylint: disable=protected-access
+
+    assert await external_harness_helpers._ensure_external_harness(adapter, _request(effort="low")) is io
+    assert calls == [(None, "low")]
+    assert metadata["session_runtime_binding"]["effort"] == "low"
+
+    # With a model, one selection switches both; the same values again change nothing.
+    calls.clear()
+    await external_harness_helpers._ensure_external_harness(adapter, _request(model="gpt-6-sol", effort="high"))
+    await external_harness_helpers._ensure_external_harness(adapter, _request(model="gpt-6-sol", effort="high"))
+    assert calls == [("gpt-6-sol", "high")]
+
+    # The expert's own effort, when its manifest names one, is set the same way.
+    calls.clear()
+    adapter._external_harness_binding["runtime"] = {"config": {"model": {"effort": "medium"}}}
+    await external_harness_helpers._ensure_external_harness(adapter, _request(effort=""))
+    assert calls == [(None, "medium")]
+    external_harness_helpers.start_external_harness.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_clis_own_effort_comes_back_with_a_new_harness(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    calls: list[Any] = []
+    old = _selecting_cli(calls)
+    new = SimpleNamespace(state=HarnessState.IDLE)
+    started: list[dict[str, Any]] = []
+
+    async def _start_harness(**kwargs: Any) -> Any:
+        started.append(kwargs)
+        return new
+
+    monkeypatch.setattr(external_harness_helpers, "start_external_harness", _start_harness)
+    monkeypatch.setattr(external_harness_helpers, "_persist_external_harness_checkpoint", AsyncMock())
+    adapter = _adapter(provider_name="codex", _external_harness_model="", _external_harness_effort="high")
+    adapter._external_harness = old  # pylint: disable=protected-access
+
+    assert await external_harness_helpers._ensure_external_harness(adapter, _request(effort="")) is new
+
+    old.stop.assert_awaited_once()
+    assert calls == []
+    assert "effort" not in started[0]
+    assert metadata["session_runtime_binding"]["effort"] == ""
+
+
+@pytest.mark.asyncio
+async def test_a_running_turn_keeps_its_effort(monkeypatch: pytest.MonkeyPatch, metadata: dict[str, Any]) -> None:
+    calls: list[Any] = []
+    io = _selecting_cli(calls)
+    io.state = HarnessState.RUNNING
+    adapter = _adapter(provider_name="codex", _external_harness_effort="low")
+    adapter._external_harness = io  # pylint: disable=protected-access
+
+    assert await external_harness_helpers._ensure_external_harness(adapter, _request(effort="high")) is io
+    assert calls == []
+    assert "effort" not in metadata["session_runtime_binding"]
+
+
+@pytest.mark.asyncio
+async def test_an_effort_that_is_no_word_is_refused(metadata: dict[str, Any]) -> None:
+    del metadata
+    for effort in (3, "very high", "HIGH", "x" * 33):
+        with pytest.raises(ValueError, match="effort"):
+            await external_harness_helpers._ensure_external_harness(_adapter(), _request(effort=effort))
+
+
 @pytest.mark.asyncio
 async def test_a_session_model_is_the_model_its_cli_starts_on(
     monkeypatch: pytest.MonkeyPatch,
@@ -564,6 +675,21 @@ async def test_a_session_model_is_the_model_its_cli_starts_on(
     )
 
     assert created[0]["config"]["model"] == {"model": "claude-haiku-4-5", "effort": "low"}
+
+    await external_harness_helpers.start_external_harness(
+        session_id="effort-session",
+        agent_template_name="codex-expert",
+        provider_name="codex",
+        runtime={"config": {"model": {"model": "gpt-6-sol", "effort": "low"}}},
+        package_path=tmp_path / "codex-expert",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={},
+        effort="high",
+    )
+
+    # The session's effort replaces the manifest's and keeps its model.
+    assert created[1]["config"]["model"] == {"model": "gpt-6-sol", "effort": "high"}
 
 
 # ---------------------------------------------------------------------------

@@ -8,6 +8,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -100,6 +101,8 @@ CODEX_PERMISSION_MODES = (
 _PERMISSION_MODES = {"claudecode": CLAUDE_PERMISSION_MODES, "codex": CODEX_PERMISSION_MODES}
 # The longest model name a chat.send may give an External Harness session.
 _MAX_MODEL_NAME = 200
+# A reasoning effort is a word of the provider's vocabulary; the provider checks the word itself.
+_EFFORT_PATTERN = re.compile(r"[a-z]{1,32}")
 # The model value with which the Claude Code CLI runs the model it picks when none is configured.
 _CLAUDE_DEFAULT_MODEL = "default"
 # The mode of each CLI in which a session asks nothing: a session starts in it unless a mode is given.
@@ -165,6 +168,13 @@ _ERROR_TEXT: dict[str, tuple[str, str]] = {
     "invalid_model": (
         "model 必须是不含空白的字符串，最多 {limit} 个字符",
         "model must be a string without whitespace, of at most {limit} characters",
+    ),
+    "invalid_effort": (
+        "effort 必须是由小写字母组成的推理档位（例如 low、high），或用空字符串恢复专家的设置",
+        (
+            "effort must be a reasoning effort of lowercase letters (for example low or high), "
+            "or an empty string for the expert's own"
+        ),
     ),
     "startup_failed": (
         "External Harness 启动失败",
@@ -1183,8 +1193,12 @@ async def start_external_harness(
     env: Mapping[str, str],
     permission_mode: str | None = None,
     model: str | None = None,
+    effort: str | None = None,
 ) -> HarnessIOAdapter:
     """Create and start one session-owned External Harness adapter.
+
+    ``effort`` is the session's own reasoning effort; without one the effort
+    of the expert's manifest applies.
 
     ``permission_mode`` is the session's own mode; without one the mode of
     the expert's manifest applies. A Claude Code session in any mode but
@@ -1198,6 +1212,9 @@ async def start_external_harness(
     if model:
         configured = config.get("model")
         config["model"] = {**(configured if isinstance(configured, Mapping) else {}), "model": model}
+    if effort:
+        configured = config.get("model")
+        config["model"] = {**(configured if isinstance(configured, Mapping) else {}), "effort": effort}
     asks = _session_asks(provider_name, config)
     mode = str(config.get("permission_mode") or _UNASKED_MODES.get(provider_name, ""))
     rails = _external_harness_rails(provider_name)
@@ -1443,9 +1460,16 @@ def _expert_model(binding: Mapping[str, Any], provider_name: str) -> str:
     return str(name) if isinstance(name, str) and name else _CLAUDE_DEFAULT_MODEL
 
 
-async def _apply_model(io: Any, model: str) -> None:
-    """Make the session's CLI run its next turns on ``model``."""
-    await io.harness.set_model(ModelSelection(model=model))
+def _expert_effort(binding: Mapping[str, Any], provider_name: str) -> str | None:
+    """The reasoning effort of the expert's manifest, or None when it leaves the CLI its own."""
+    configured = _merge_host_external_cli_config(provider_name, _runtime_config(binding["runtime"])).get("model")
+    effort = configured.get("effort") if isinstance(configured, Mapping) else None
+    return effort if isinstance(effort, str) and effort else None
+
+
+async def _apply_model(io: Any, model: str | None, effort: str | None = None) -> None:
+    """Make the session's CLI run its next turns on ``model`` and ``effort``; None keeps the current one."""
+    await io.harness.set_model(ModelSelection(model=model, effort=effort))
 
 
 _IMAGE_MIME_TYPES = {
@@ -1701,6 +1725,24 @@ def _requested_model(request: AgentRequest) -> str | None:
     return model
 
 
+def _requested_effort(request: AgentRequest) -> str | None:
+    """Return the reasoning effort a chat.send asks for: a word, "" for the expert's own, or None for no change."""
+    params = request.params if isinstance(request.params, dict) else {}
+    effort = params.get("effort")
+    if effort is None:
+        return None
+    if not isinstance(effort, str) or (effort and not _EFFORT_PATTERN.fullmatch(effort)):
+        raise ValueError(_error_text("invalid_effort"))
+    return effort
+
+
+def _stored_effort(session_id: str) -> str | None:
+    """Return the reasoning effort kept with the session's binding, if any."""
+    stored = get_session_metadata(session_id, cache_bust=True).get("session_runtime_binding")
+    effort = stored.get("effort") if isinstance(stored, dict) else None
+    return effort if isinstance(effort, str) and effort else None
+
+
 def _stored_model(session_id: str) -> str | None:
     """Return the model kept with the session's binding, if any."""
     stored = get_session_metadata(session_id, cache_bust=True).get("session_runtime_binding")
@@ -1718,6 +1760,11 @@ def _stored_permission_mode(session_id: str, provider_name: str = "claudecode") 
 def _store_permission_mode(session_id: str, mode: str) -> None:
     """Keep the session's permission mode with its binding, for a later harness."""
     _store_binding_value(session_id, "permission_mode", mode)
+
+
+def _store_effort(session_id: str, effort: str) -> None:
+    """Keep the session's reasoning effort with its binding, for a later harness; "" for the expert's own."""
+    _store_binding_value(session_id, "effort", effort)
 
 
 def _store_model(session_id: str, model: str) -> None:
@@ -2437,22 +2484,43 @@ async def _ensure_external_harness(
     provider_name = str(binding.get("provider_name") or "")
     requested_mode = _requested_permission_mode(request, provider_name)
     requested_model = _requested_model(request)
+    requested_effort = _requested_effort(request)
+    restart = False
     if existing is not None:
         if existing.state is HarnessState.RUNNING:
-            # A running turn keeps its mode and its model; the request is answered as before.
+            # A running turn keeps its mode, its model and its effort; the request is answered as before.
             return existing
         current_mode = getattr(adapter, "_external_harness_permission_mode", None)
-        if requested_model is not None and requested_model != (
+        model_changes = requested_model is not None and requested_model != (
             getattr(adapter, "_external_harness_model", None) or ""
-        ):
-            # The model first: whether the CLI can run in a mode depends on its model.
+        )
+        effort_changes = requested_effort is not None and requested_effort != (
+            getattr(adapter, "_external_harness_effort", None) or ""
+        )
+        if model_changes:
             _store_model(session_id, requested_model)
-            await _apply_model(existing, requested_model or _expert_model(binding, provider_name))
-            adapter._external_harness_model = requested_model  # pylint: disable=protected-access
+        if effort_changes:
+            _store_effort(session_id, requested_effort)
+        effort = (requested_effort or _expert_effort(binding, provider_name)) if effort_changes else None
+        if effort_changes and effort is None:
+            # The CLI's own effort, which the expert leaves it, comes back only with a new harness.
+            restart = True
+        elif model_changes or effort_changes:
+            # The model first: whether the CLI can run in a mode depends on its model.
+            await _apply_model(
+                existing,
+                (requested_model or _expert_model(binding, provider_name)) if model_changes else None,
+                effort,
+            )
+            if model_changes:
+                adapter._external_harness_model = requested_model  # pylint: disable=protected-access
+            if effort_changes:
+                adapter._external_harness_effort = requested_effort  # pylint: disable=protected-access
             if requested_mode is None or requested_mode == current_mode:
-                if current_mode and current_mode != _UNASKED_MODES.get(provider_name):
+                if model_changes and current_mode and current_mode != _UNASKED_MODES.get(provider_name):
                     await _apply_permission_mode(existing, current_mode, provider_name)
                 return existing
+    if existing is not None and not restart:
         if requested_mode is None or requested_mode == current_mode:
             return existing
         _store_permission_mode(session_id, requested_mode)
@@ -2470,15 +2538,23 @@ async def _ensure_external_harness(
         # Whether the session asks is fixed when its harness starts: restart it
         # in the new mode; the CLI session resumes from its checkpoint.
         await stop_external_harness(adapter)
+    elif existing is not None:
+        # A restart for the effort: the CLI session resumes from its checkpoint.
+        if requested_mode is not None:
+            _store_permission_mode(session_id, requested_mode)
+        await stop_external_harness(adapter)
     else:
         if requested_mode is not None:
             _store_permission_mode(session_id, requested_mode)
         if requested_model is not None:
             _store_model(session_id, requested_model)
+        if requested_effort is not None:
+            _store_effort(session_id, requested_effort)
     session_mode = requested_mode
     if session_mode is None and provider_name in _PERMISSION_MODES:
         session_mode = _stored_permission_mode(session_id, provider_name)
     session_model = requested_model if requested_model is not None else _stored_model(session_id)
+    session_effort = requested_effort if requested_effort is not None else _stored_effort(session_id)
     language_resolver = getattr(adapter, "_resolve_runtime_language", None)
     if callable(language_resolver):
         language = language_resolver()
@@ -2503,10 +2579,12 @@ async def _ensure_external_harness(
         env=dict(os.environ),
         **({"permission_mode": session_mode} if session_mode is not None else {}),
         **({"model": session_model} if session_model else {}),
+        **({"effort": session_effort} if session_effort else {}),
     )
     adapter._external_harness = io  # pylint: disable=protected-access
     adapter._external_harness_permission_mode = session_mode  # pylint: disable=protected-access
     adapter._external_harness_model = session_model or ""  # pylint: disable=protected-access
+    adapter._external_harness_effort = session_effort or ""  # pylint: disable=protected-access
     return io
 
 

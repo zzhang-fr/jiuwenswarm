@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const childProcess = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -18,6 +19,8 @@ function memoryTrust() {
 function fixture({
   answer = 1, checked = false, editors = ['vscode'], pick = null, linkTrust = memoryTrust(), messageBox = null,
 } = {}) {
+  const spawned = [];
+  const spawn = (...args) => { spawned.push(args); return childProcess.spawn(...args); };
   const handlers = new Map();
   const opened = [];
   const asked = [];
@@ -38,10 +41,11 @@ function fixture({
     },
     getMainWindow: () => owner,
     linkTrust,
+    spawn,
   });
   const trusted = { sender: owner.webContents, senderFrame: owner.webContents.mainFrame };
   const call = (name, ...args) => handlers.get(`desktop:plugin:${name}`)(trusted, ...args);
-  return { handlers, call, owner, opened, asked, revealed, sent, dialogs, controller, linkTrust };
+  return { handlers, call, owner, opened, asked, revealed, sent, dialogs, controller, linkTrust, spawned };
 }
 
 const LINKS = { externalLinks: ['https://sign-in.example.com'] };
@@ -241,7 +245,7 @@ test('the platform shell runs a command line as typed; the app keeps its own var
 
 test('a command runs only in a folder the person chose for the plugin, and streams its output and exit', posix, async () => {
   const { folder } = sessionFolder();
-  const { call, sent, dialogs } = fixture({ pick: folder });
+  const { call, sent, dialogs } = fixture({ pick: folder, answer: 0 });
   await call('attach', 'f1', 'example-plugin', COMMANDS);
   await assert.rejects(call('request', 'f1', { action: 'runCommand', params: { folder, command: 'echo hi' } }), /FOLDER_NOT_CHOSEN/);
   assert.deepEqual(await call('request', 'f1', { action: 'chooseFolder', params: {} }), { folder });
@@ -261,7 +265,7 @@ test('a command runs only in a folder the person chose for the plugin, and strea
 
 test('a cancelled command stops, and a frame that goes away stops its commands', posix, async () => {
   const { folder } = sessionFolder();
-  const { call, sent } = fixture({ pick: folder });
+  const { call, sent } = fixture({ pick: folder, answer: 0 });
   await call('attach', 'f1', 'example-plugin', COMMANDS);
   await call('request', 'f1', { action: 'chooseFolder', params: {} });
   const { commandId } = await call('request', 'f1', { action: 'runCommand', params: { folder, command: 'sleep 30' } });
@@ -286,12 +290,51 @@ test('a cancelled dialog gives no folder; undeclared, malformed or excess comman
   assert.deepEqual(await call('request', 'f1', { action: 'cancelCommand', params: { commandId: 'c99' } }), { cancelled: false });
   await call('attach', 'f2', 'example-plugin', LINKS);
   await assert.rejects(call('request', 'f2', { action: 'chooseFolder', params: {} }), /ACTION_NOT_DECLARED/);
-  const busy = fixture({ pick: folder });
+  const busy = fixture({ pick: folder, answer: 0 });
   await busy.call('attach', 'f1', 'example-plugin', COMMANDS);
   await busy.call('request', 'f1', { action: 'chooseFolder', params: {} });
   for (let i = 0; i < 4; i += 1) await busy.call('request', 'f1', { action: 'runCommand', params: { folder, command: 'sleep 30' } });
   await assert.rejects(busy.call('request', 'f1', { action: 'runCommand', params: { folder, command: 'sleep 30' } }), /TOO_MANY_COMMANDS/);
   busy.controller.closeAll('workspace_navigation');
+});
+
+test('a command runs only once the person confirms the exact command line and folder; Cancel is the default', posix, async () => {
+  const { folder } = sessionFolder();
+  const declined = fixture({ pick: folder, answer: 1 });
+  await declined.call('attach', 'f1', 'example-plugin', COMMANDS);
+  await declined.call('request', 'f1', { action: 'chooseFolder', params: {} });
+  assert.deepEqual(await declined.call('request', 'f1', { action: 'runCommand', params: { folder, command: '  touch ran.txt ' } }), { commandId: null });
+  assert.equal(declined.spawned.length, 0);
+  assert.equal(fs.existsSync(path.join(folder, 'ran.txt')), false);
+  const [asked] = declined.asked;
+  assert.equal(asked.detail, `touch ran.txt\n\nIn the folder ${folder}\n\nAsked by the plugin example-plugin.`);
+  assert.deepEqual([asked.buttons, asked.defaultId, asked.cancelId], [['Run', 'Cancel'], 1, 1]);
+  assert.equal(asked.checkboxLabel, undefined, 'no "don\'t ask again"');
+  const agreed = fixture({ pick: folder, answer: 0 });
+  await agreed.call('attach', 'f1', 'example-plugin', COMMANDS);
+  await agreed.call('request', 'f1', { action: 'chooseFolder', params: {} });
+  const first = await agreed.call('request', 'f1', { action: 'runCommand', params: { folder, command: 'true' } });
+  const second = await agreed.call('request', 'f1', { action: 'runCommand', params: { folder, command: 'true' } });
+  assert.ok(first.commandId && second.commandId);
+  assert.equal(agreed.asked.length, 2, 'every run is asked');
+  assert.equal(agreed.spawned.length, 2);
+  await finished(agreed.sent, second.commandId);
+});
+
+test('a frame that detaches while its command waits for the person starts nothing', posix, async () => {
+  const { folder } = sessionFolder();
+  let answer;
+  const waiting = new Promise(resolve => { answer = resolve; });
+  const { call, spawned } = fixture({ pick: folder, messageBox: () => waiting });
+  await call('attach', 'f1', 'example-plugin', COMMANDS);
+  await call('request', 'f1', { action: 'chooseFolder', params: {} });
+  const run = call('request', 'f1', { action: 'runCommand', params: { folder, command: 'touch ran.txt' } });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await call('detach', 'f1');
+  answer({ response: 0 });
+  await assert.rejects(run, /FRAME_NOT_ATTACHED/);
+  assert.equal(spawned.length, 0);
+  assert.equal(fs.existsSync(path.join(folder, 'ran.txt')), false);
 });
 
 test('dispose removes the channels', () => {

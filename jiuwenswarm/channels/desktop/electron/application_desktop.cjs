@@ -205,6 +205,23 @@ function createApplicationDesktop({
 
   // The person confirms each address in a dialog of the desktop's own that names it and the plugin. For an origin
   // the plugin declares, the dialog offers to stop asking for that origin from that plugin.
+  // The person confirms each command in a dialog of the desktop's own that shows the exact command line, the folder
+  // and the plugin, with Cancel as the default; nothing is remembered, so every run is asked.
+  async function confirmCommand(frame, folder, command) {
+    const owner = main();
+    if (!alive(owner)) return false;
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'warning',
+      buttons: ['Run', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+      message: 'Run this command?',
+      detail: `${command}\n\nIn the folder ${folder}\n\nAsked by the plugin ${frame.pluginId}.`,
+    });
+    return response === 0;
+  }
+
   async function confirmLink(frame, url, rememberable) {
     const owner = main();
     if (!alive(owner)) return { open: false, remember: false };
@@ -239,7 +256,8 @@ function createApplicationDesktop({
       chosenFolders.get(frame.pluginId).add(folder);
       return { folder };
     },
-    // Runs a command the person typed, in a folder the person chose for this plugin, and streams its output.
+    // Runs a command the person typed, in a folder the person chose for this plugin, once the person confirms it, and
+    // streams its output. The frame must still be attached when the command starts: the checks before it wait.
     async runCommand(frame, params) {
       if (!frame.commands) throw new Error('ACTION_NOT_DECLARED');
       const { folder, command } = params;
@@ -250,7 +268,12 @@ function createApplicationDesktop({
       try { real = await fs.realpath(folder); } catch { throw new Error('FOLDER_NOT_CHOSEN'); }
       if (!chosenFolders.get(frame.pluginId)?.has(real)) throw new Error('FOLDER_NOT_CHOSEN');
       if (frame.commands.size >= MAX_COMMANDS_PER_FRAME) throw new Error('TOO_MANY_COMMANDS');
-      return { commandId: startCommand(frame, real, command.trim()) };
+      const line = command.trim();
+      if (frames.get(frame.key) !== frame) throw new Error('FRAME_NOT_ATTACHED');
+      if (!(await confirmCommand(frame, real, line))) return { commandId: null };
+      if (frames.get(frame.key) !== frame) throw new Error('FRAME_NOT_ATTACHED');
+      if (frame.commands.size >= MAX_COMMANDS_PER_FRAME) throw new Error('TOO_MANY_COMMANDS');
+      return { commandId: startCommand(frame, real, line) };
     },
     async cancelCommand(frame, params) {
       if (!frame.commands) throw new Error('ACTION_NOT_DECLARED');

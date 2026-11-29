@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import logging
@@ -107,6 +108,10 @@ _CLI_AGENT_LABELS = {
     "claude": "Claude",
     "codex": "Codex",
 }
+
+# Bounds starting the short-lived Codex App Server plus thread/fork, below the
+# web client's 60 s session.fork timeout so the server answers first.
+_CODEX_FORK_TIMEOUT_SECONDS = 45.0
 _ERROR_TEXT: dict[str, tuple[str, str]] = {
     "template_name_type": (
         "agent_template_name 必须是字符串",
@@ -221,6 +226,13 @@ _ERROR_TEXT: dict[str, tuple[str, str]] = {
     "cancel_requested": (
         "已请求取消 External Harness 任务",
         "External Harness cancel requested",
+    ),
+    "fork_expert_changed": (
+        "三方专家会话的副本只能沿用原专家 {template!r}；请先恢复原专家选择再复制，或新建会话后切换专家",
+        (
+            "A copy of an External Harness session keeps its expert {template!r}; "
+            "restore that expert before copying, or start a new session to switch experts"
+        ),
     ),
 }
 
@@ -449,9 +461,17 @@ class _ClaudeProjectFiles:
         name = f"{key['session_id']}.jsonl"
         path = self._projects / key["project_key"] / name
         if not path.is_file():
-            path = next(self._projects.glob(f"*/{name}"), None)
-            if path is None:
+            # A transcript whose folder name differs from project_key_for_directory
+            # (a long path) is found by session id in any project, if only one has it.
+            found = sorted(self._projects.glob(f"*/{name}"))
+            if not found:
                 return None
+            if len(found) > 1:
+                raise LookupError(
+                    f"Claude Code transcript {name} is in several projects: "
+                    + ", ".join(str(match.parent) for match in found)
+                )
+            path = found[0]
         entries: list[dict[str, Any]] = []
         for line in path.read_text(encoding="utf-8").splitlines():
             try:
@@ -467,20 +487,27 @@ class _ClaudeProjectFiles:
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / f"{key['session_id']}.jsonl"
         if path in self._created:
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
+            flags = os.O_WRONLY | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         else:
             # A new transcript is private and never an existing file or link,
             # as the SDK's own fork_session creates it.
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+
+        def opener(name: str, _flags: int) -> int:
+            return os.open(name, flags, 0o600)
+
+        with open(path, "a", encoding="utf-8", opener=opener) as out:
             self._created.add(path)
-        with os.fdopen(fd, "a", encoding="utf-8") as out:
-            for entry in entries:
-                out.write(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n")
+            out.writelines(
+                json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n" for entry in entries
+            )
 
     async def load(self, key: Mapping[str, str]) -> list[dict[str, Any]] | None:
+        """Return the transcript entries of the session ``key`` names, or None."""
         return await asyncio.to_thread(self._read, key)
 
     async def append(self, key: Mapping[str, str], entries: list[Any]) -> None:
+        """Append ``entries`` to the fork's transcript in the target's project."""
         await asyncio.to_thread(self._write, key, entries)
 
 
@@ -496,18 +523,40 @@ def _claude_projects_dir(env: Mapping[str, str]) -> Path:
 async def _fork_claude_session(
     source_session: str, source_cwd: Path, target_cwd: Path, env: Mapping[str, str],
 ) -> str:
-    """Fork a Claude Code session in the store the CLI uses with ``env``."""
+    """Fork a Claude Code session in the store the CLI uses with ``env``.
+
+    Raises:
+        FileNotFoundError: The source transcript is not in that store.
+    """
+    from jiuwenswarm.common.external_cli_runtime import (
+        activate_external_cli_runtime_paths,
+    )
+
+    # A frozen app installs claude_agent_sdk outside the bundle; this process
+    # must expose its site-packages before importing it.
+    activate_external_cli_runtime_paths()
     from claude_agent_sdk import fork_session_via_store, project_key_for_directory
 
-    store = _ClaudeProjectFiles(_claude_projects_dir(env), project_key_for_directory(target_cwd))
-    result = await fork_session_via_store(store, source_session, directory=str(source_cwd))
+    projects = _claude_projects_dir(env)
+    store = _ClaudeProjectFiles(projects, project_key_for_directory(target_cwd))
+    try:
+        result = await fork_session_via_store(store, source_session, directory=str(source_cwd))
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Claude Code transcript {source_session}.jsonl not found under {projects}"
+        ) from exc
     return result.session_id
 
 
 async def _fork_codex_thread(
     source_thread: str, harness_config: Any, env: dict[str, str], target_cwd: Path,
 ) -> str:
-    """Fork a Codex thread through a short-lived App Server started like the harness's."""
+    """Fork a Codex thread through a short-lived App Server started like the harness's.
+
+    Raises:
+        TimeoutError: The App Server did not start and fork the thread within
+            ``_CODEX_FORK_TIMEOUT_SECONDS``.
+    """
     from openai_codex import AsyncCodex, CodexConfig
 
     config = CodexConfig(
@@ -516,9 +565,109 @@ async def _fork_codex_thread(
         cwd=str(target_cwd),
         env=env,
     )
-    async with AsyncCodex(config=config) as codex:
-        thread = await codex.thread_fork(source_thread, cwd=str(target_cwd))
-    return str(thread.id)
+
+    async def fork() -> str:
+        async with AsyncCodex(config=config) as codex:
+            thread = await codex.thread_fork(source_thread, cwd=str(target_cwd))
+        return str(thread.id)
+
+    try:
+        return await asyncio.wait_for(fork(), timeout=_CODEX_FORK_TIMEOUT_SECONDS)
+    except TimeoutError as exc:
+        raise TimeoutError(
+            f"codex thread/fork did not finish within {_CODEX_FORK_TIMEOUT_SECONDS:g}s"
+        ) from exc
+
+
+async def _discard_cli_fork(
+    provider_name: str,
+    forked: str,
+    harness_config: Any,
+    env: dict[str, str],
+    target_cwd: Path,
+) -> None:
+    """Remove a CLI fork that no copy is bound to; log what cannot be removed."""
+    try:
+        if provider_name == "claudecode":
+            from claude_agent_sdk import project_key_for_directory
+
+            transcript = _claude_projects_dir(env) / project_key_for_directory(target_cwd) / f"{forked}.jsonl"
+            await asyncio.to_thread(transcript.unlink, missing_ok=True)
+            # The project folder goes too when the fork was the only file in it.
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(transcript.parent.rmdir)
+            return
+        from openai_codex import AsyncCodex, CodexConfig
+
+        config = CodexConfig(
+            codex_bin=harness_config.codex_bin,
+            config_overrides=tuple(harness_config.config_overrides),
+            cwd=str(target_cwd),
+            env=env,
+        )
+
+        async def archive() -> None:
+            async with AsyncCodex(config=config) as codex:
+                await codex.thread_archive(forked)
+
+        await asyncio.wait_for(archive(), timeout=_CODEX_FORK_TIMEOUT_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Removing the unused %s fork %s failed: %s",
+            provider_name,
+            forked,
+            _visible_error(exc, type(exc).__name__),
+        )
+
+
+def check_external_harness_fork(
+    source_session_id: str,
+    *,
+    at_message: bool = False,
+    session_equipment_override: Mapping[str, object] | None = None,
+) -> None:
+    """Refuse, before anything is copied, a copy that ``fork_external_harness_session`` refuses.
+
+    Raises:
+        ValueError: The source is an External Harness session and the copy
+            starts at a message or switches or clears the expert.
+    """
+    stored = get_session_metadata(source_session_id, cache_bust=True).get("session_runtime_binding")
+    if not isinstance(stored, dict) or stored.get("kind") != _EXTERNAL_HARNESS_KIND:
+        return
+    if at_message:
+        raise ValueError(_error_text("fork_at_message_unsupported"))
+    _check_fork_keeps_expert(str(stored.get("agent_template_name") or ""), session_equipment_override)
+
+
+def _check_fork_keeps_expert(
+    bound_template_name: str,
+    session_equipment_override: Mapping[str, object] | None,
+) -> None:
+    """Refuse a copy whose equipment override names an expert other than the bound one.
+
+    The copy is bound to the source's expert and the binding cannot change, so
+    an override switching (or clearing) the expert would leave a copy whose
+    every message fails with ``binding_conflict``.
+
+    Raises:
+        ValueError: The override selects a different expert or clears it.
+    """
+    if not session_equipment_override or "agent_template_name" not in session_equipment_override:
+        return
+    requested = session_equipment_override.get("agent_template_name")
+    requested_name = requested.strip() if isinstance(requested, str) else ""
+    keeps_expert = False
+    if requested_name:
+        try:
+            keeps_expert = (
+                equipment.resolve_equipment_runtime_id("agent_templates", requested_name)
+                == bound_template_name
+            )
+        except Exception:
+            logger.debug("resolve requested expert %r failed", requested_name, exc_info=True)
+    if not keeps_expert:
+        raise ValueError(_error_text("fork_expert_changed", template=bound_template_name))
 
 
 async def fork_external_harness_session(
@@ -526,6 +675,7 @@ async def fork_external_harness_session(
     target_session_id: str,
     *,
     at_message: bool = False,
+    session_equipment_override: Mapping[str, object] | None = None,
 ) -> bool:
     """Bind a copy of an External Harness session to a fork of its CLI session.
 
@@ -533,9 +683,21 @@ async def fork_external_harness_session(
     fork of the source's CLI session (Claude Code ``fork_session_via_store``,
     Codex ``thread/fork``), placed for the target's working folder; the
     source's own CLI session is unchanged. The fork reads the CLI's sessions
-    with the configuration and environment a normal start of the expert gets. A source that has run no turn has no CLI session
-    yet, and the target starts one of its own. Return False when the source is
+    with the configuration and environment a normal start of the expert gets.
+    A source that has run no turn has no CLI session yet, and the target starts
+    one of its own. Return False when the source is
     not an External Harness session.
+
+    Args:
+        source_session_id: Session being copied.
+        target_session_id: The copy.
+        at_message: Whether the copy starts at a message; refused for an
+            External Harness session.
+        session_equipment_override: Equipment the copy was given in place of
+            the source's; refused when it switches or clears the expert.
+
+    Raises:
+        ValueError: The copy is refused, or forking the CLI session failed.
     """
     stored = get_session_metadata(source_session_id, cache_bust=True).get("session_runtime_binding")
     if not isinstance(stored, dict) or stored.get("kind") != _EXTERNAL_HARNESS_KIND:
@@ -544,6 +706,7 @@ async def fork_external_harness_session(
         raise ValueError(_error_text("fork_at_message_unsupported"))
     agent_template_name = str(stored.get("agent_template_name") or "")
     provider_name = str(stored.get("provider_name") or "")
+    _check_fork_keeps_expert(agent_template_name, session_equipment_override)
     binding: dict[str, Any] = {
         "kind": _EXTERNAL_HARNESS_KIND,
         "agent_template_name": agent_template_name,
@@ -555,6 +718,7 @@ async def fork_external_harness_session(
         provider_name=provider_name,
     )
     target_checkpoint: HarnessCheckpoint | None = None
+    discard: tuple[Any, dict[str, str], Path] | None = None
     if source_checkpoint is not None:
         data = dict(source_checkpoint.data)
         key = _FORK_SESSION_KEYS.get(provider_name)
@@ -576,6 +740,7 @@ async def fork_external_harness_session(
                 _error_text("fork_failed", detail=_visible_error(exc, type(exc).__name__))
             ) from exc
         data[key] = forked
+        discard = (harness_config, env, target_cwd)
         data["resumed"] = False
         target_checkpoint = HarnessCheckpoint(
             provider=source_checkpoint.provider,
@@ -587,25 +752,31 @@ async def fork_external_harness_session(
             data=data,
             provider_session_id=forked,
         )
-    with _BINDING_LOCK:
-        update_session_metadata(
-            session_id=target_session_id,
-            session_runtime_binding=binding,
-            **(
-                {
-                    "session_harness_checkpoint": _checkpoint_metadata(
-                        target_checkpoint,
-                        agent_template_name=agent_template_name,
-                        provider_name=provider_name,
-                    )
-                }
-                if target_checkpoint is not None
-                else {}
-            ),
-            touch_last_message_at=False,
-            cache_bust=True,
-            sync_write=True,
-        )
+    try:
+        with _BINDING_LOCK:
+            update_session_metadata(
+                session_id=target_session_id,
+                session_runtime_binding=binding,
+                **(
+                    {
+                        "session_harness_checkpoint": _checkpoint_metadata(
+                            target_checkpoint,
+                            agent_template_name=agent_template_name,
+                            provider_name=provider_name,
+                        )
+                    }
+                    if target_checkpoint is not None
+                    else {}
+                ),
+                touch_last_message_at=False,
+                cache_bust=True,
+                sync_write=True,
+            )
+    except BaseException:
+        if discard is not None and target_checkpoint is not None:
+            # The copy is not bound to the fork; remove it instead of leaving it behind.
+            await _discard_cli_fork(provider_name, target_checkpoint.provider_session_id or "", *discard)
+        raise
     return True
 
 

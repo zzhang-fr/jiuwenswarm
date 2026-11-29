@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, Self
 from unittest.mock import AsyncMock
 import uuid
@@ -353,8 +354,13 @@ async def test_failed_cli_fork_removes_the_copy(monkeypatch: pytest.MonkeyPatch,
 
     seen: dict[str, Any] = {}
 
-    async def fork_cli(source: str, target: str, *, at_message: bool) -> bool:
-        seen.update(source=source, target=target, at_message=at_message)
+    async def fork_cli(
+        source: str, target: str, *, at_message: bool, session_equipment_override: Any = None,
+    ) -> bool:
+        seen.update(
+            source=source, target=target, at_message=at_message,
+            override=session_equipment_override,
+        )
         raise ValueError("Forking the CLI session failed: boom")
 
     monkeypatch.setattr(session_ops_service, "fork_session", fork_session)
@@ -366,12 +372,292 @@ async def test_failed_cli_fork_removes_the_copy(monkeypatch: pytest.MonkeyPatch,
 
     with pytest.raises(SessionProvisionError) as raised:
         await provisioner.prepare_session_fork(
-            SessionForkInput(channel_id="web", source_session_id="s", target_session_id="t")
+            SessionForkInput(
+                channel_id="web", source_session_id="s", target_session_id="t",
+                session_equipment_override={"agent_template_name": "other"},
+            )
         )
 
     assert raised.value.code == "BAD_REQUEST"
-    assert seen == {"source": "s", "target": "t", "at_message": False}
+    assert seen == {
+        "source": "s", "target": "t", "at_message": False,
+        "override": {"agent_template_name": "other"},
+    }
     assert not (tmp_path / "t").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "override",
+    [{"agent_template_name": "other"}, {"agent_template_name": ""}, {"agent_template_name": None}],
+)
+async def test_copy_is_refused_when_the_override_switches_or_clears_the_expert(
+    metadata: dict[str, dict[str, Any]], monkeypatch: pytest.MonkeyPatch, override: dict[str, Any],
+) -> None:
+    _bind(metadata, "claudecode", "coder")
+    monkeypatch.setattr(
+        external_harness_helpers.equipment, "resolve_equipment_runtime_id", lambda _kind, name: name,
+    )
+
+    with pytest.raises(ValueError, match="coder"):
+        await external_harness_helpers.fork_external_harness_session(
+            "source", "target", session_equipment_override=override,
+        )
+    assert "session_runtime_binding" not in metadata["target"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "override",
+    [None, {}, {"plugin_names": ["p"], "mcp": []}, {"agent_template_name": " hub-uuid "}],
+)
+async def test_copy_keeps_its_expert_when_the_override_does(
+    metadata: dict[str, dict[str, Any]], monkeypatch: pytest.MonkeyPatch, override: dict[str, Any] | None,
+) -> None:
+    _bind(metadata, "claudecode", "coder")
+    # A Hub asset UUID resolves to the bound local package id.
+    monkeypatch.setattr(
+        external_harness_helpers.equipment, "resolve_equipment_runtime_id",
+        lambda _kind, name: "coder" if name == "hub-uuid" else name,
+    )
+
+    assert await external_harness_helpers.fork_external_harness_session(
+        "source", "target", session_equipment_override=override,
+    )
+    assert metadata["target"]["session_runtime_binding"]["agent_template_name"] == "coder"
+
+
+def _fake_claude_sdk(
+    monkeypatch: pytest.MonkeyPatch, events: list[str], *, forked: str = "claude-forked",
+) -> None:
+    from jiuwenswarm.common import external_cli_runtime
+
+    monkeypatch.setattr(
+        external_cli_runtime, "activate_external_cli_runtime_paths", lambda: events.append("activate"),
+    )
+    sdk = ModuleType("claude_agent_sdk")
+
+    async def fork_session_via_store(store: Any, session: str, *, directory: str) -> SimpleNamespace:
+        events.append("fork")
+        if await store.load({"project_key": Path(directory).name, "session_id": session}) is None:
+            raise FileNotFoundError(f"Session {session} not found")
+        return SimpleNamespace(session_id=forked)
+
+    sdk.fork_session_via_store = fork_session_via_store  # type: ignore[attr-defined]
+    sdk.project_key_for_directory = lambda path: Path(path).name  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "claude_agent_sdk", sdk)
+
+
+@pytest.mark.asyncio
+async def test_claude_fork_exposes_managed_sdk_paths_before_importing_the_sdk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    _fake_claude_sdk(monkeypatch, events)
+    original_import = __import__
+
+    def tracking_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "claude_agent_sdk":
+            events.append("import")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", tracking_import)
+    work = tmp_path / "work"
+    (tmp_path / "claude" / "projects" / "work").mkdir(parents=True)
+    (tmp_path / "claude" / "projects" / "work" / "s.jsonl").write_text("{}\n")
+    env = {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}
+
+    assert await external_harness_helpers._fork_claude_session("s", work, work, env) == "claude-forked"
+    assert events == ["activate", "import", "fork"]
+
+
+@pytest.mark.asyncio
+async def test_missing_source_transcript_reports_where_it_looked(
+    metadata: dict[str, dict[str, Any]], launch: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    _fake_claude_sdk(monkeypatch, events)
+    (tmp_path / "claude" / "projects").mkdir(parents=True)
+    env = {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}
+
+    with pytest.raises(FileNotFoundError, match="claude-source.jsonl not found under"):
+        await external_harness_helpers._fork_claude_session(
+            "claude-source", tmp_path / "source", tmp_path / "target", env,
+        )
+
+    # The copy is refused with that reason.
+    launch["env"] = env
+    _bind(metadata, "claudecode", "coder")
+    metadata["source"]["session_harness_checkpoint"] = _checkpoint(
+        "claudecode", "coder", "source", {"session_id": "claude-source"},
+    )
+    with pytest.raises(ValueError, match="not found under"):
+        await external_harness_helpers.fork_external_harness_session("source", "target")
+    assert events[:2] == ["activate", "fork"]
+    assert "session_runtime_binding" not in metadata["target"]
+
+
+@pytest.mark.asyncio
+async def test_codex_fork_gives_up_after_the_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    closed: list[bool] = []
+
+    class HangingCodex:
+        def __init__(self, *, config: Any) -> None:
+            self.config = config
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            closed.append(True)
+
+        async def thread_fork(self, _thread: str, *, cwd: str) -> Any:
+            await asyncio.Event().wait()
+
+    codex = ModuleType("openai_codex")
+    codex.AsyncCodex = HangingCodex  # type: ignore[attr-defined]
+    codex.CodexConfig = lambda **kwargs: kwargs  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openai_codex", codex)
+    monkeypatch.setattr(external_harness_helpers, "_CODEX_FORK_TIMEOUT_SECONDS", 0.05)
+    harness_config = SimpleNamespace(codex_bin=None, config_overrides=())
+
+    with pytest.raises(TimeoutError, match="did not finish within"):
+        await external_harness_helpers._fork_codex_thread("thread", harness_config, {}, tmp_path)
+    # The short-lived App Server is shut down on timeout.
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_a_copy_at_a_message_is_refused_before_anything_is_copied(
+    metadata: dict[str, dict[str, Any]], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jiuwenswarm.agents.harness.common import session_ops_service
+    from jiuwenswarm.runtime.session_provisioner import (
+        RuntimeSessionProvisioner,
+        SessionProvisionError,
+    )
+
+    _bind(metadata, "claudecode", "coder")
+    copied: list[Any] = []
+    monkeypatch.setattr(session_ops_service, "fork_session", lambda **kwargs: copied.append(kwargs))
+    created = AsyncMock(return_value="t")
+    provisioner = RuntimeSessionProvisioner(
+        agent_manager=SimpleNamespace(get_agent_nowait=lambda _channel: None, create_session=created),
+        plan_controller=SimpleNamespace(),
+    )
+
+    with pytest.raises(SessionProvisionError) as raised:
+        await provisioner.prepare_session_fork(
+            SessionForkInput(channel_id="web", source_session_id="source", cutoff_message_id="m-3")
+        )
+
+    assert raised.value.code == "BAD_REQUEST"
+    assert copied == []
+    created.assert_not_awaited()
+
+
+def test_a_cleanup_that_fails_is_logged(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import jiuwenswarm.common.utils as common_utils
+    from jiuwenswarm.runtime import session_provisioner
+
+    monkeypatch.setattr(common_utils, "get_agent_sessions_dir", lambda: tmp_path)
+    (tmp_path / "t").mkdir()
+
+    def refuse(path: Path) -> None:
+        if not path.exists():
+            raise FileNotFoundError(path)
+        raise PermissionError("busy")
+
+    monkeypatch.setattr(session_provisioner.shutil, "rmtree", refuse)
+    with caplog.at_level("WARNING"):
+        session_provisioner.RuntimeSessionProvisioner._remove_created_session_dirs(["t", "missing"])
+
+    assert [record.getMessage() for record in caplog.records] == [
+        "Failed to remove half-created session dir t: busy",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_claude_fork_no_copy_is_bound_to_is_removed(
+    metadata: dict[str, dict[str, Any]], launch: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    pytest.importorskip("claude_agent_sdk")
+    from claude_agent_sdk import project_key_for_directory
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    projects = tmp_path / "claude" / "projects"
+    launch["env"] = {"CLAUDE_CONFIG_DIR": str(tmp_path / "claude")}
+    _bind(metadata, "claudecode", "coder")
+    source_cwd = tmp_path / "source"
+    metadata["source"]["project_dir"] = str(source_cwd)
+    source_id = _write_claude_transcript(projects, source_cwd)
+    metadata["source"]["session_harness_checkpoint"] = _checkpoint(
+        "claudecode", "coder", "source", {"session_id": source_id},
+    )
+
+    def broken_write(**_fields: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(external_harness_helpers, "update_session_metadata", broken_write)
+
+    with pytest.raises(OSError, match="disk full"):
+        await external_harness_helpers.fork_external_harness_session("source", "target")
+
+    target_project = projects / project_key_for_directory((tmp_path / "target-work").resolve())
+    assert not target_project.exists()
+    assert (projects / project_key_for_directory(source_cwd) / f"{source_id}.jsonl").is_file()
+
+
+@pytest.mark.asyncio
+async def test_a_transcript_outside_its_project_is_read_only_when_one_project_has_it(
+    tmp_path: Path,
+) -> None:
+    store = external_harness_helpers._ClaudeProjectFiles(tmp_path, "target")
+    key = {"project_key": "renamed", "session_id": "s"}
+    (tmp_path / "long-a").mkdir()
+    (tmp_path / "long-a" / "s.jsonl").write_text('{"uuid": "a"}\n')
+
+    assert await store.load(key) == [{"uuid": "a"}]
+
+    (tmp_path / "long-b").mkdir()
+    (tmp_path / "long-b" / "s.jsonl").write_text('{"uuid": "b"}\n')
+    with pytest.raises(LookupError, match="s.jsonl is in several projects"):
+        await store.load(key)
+
+
+@pytest.mark.asyncio
+async def test_a_codex_fork_no_copy_is_bound_to_is_archived(
+    metadata: dict[str, dict[str, Any]], launch: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codex = _RecordingCodex()
+    archived: list[str] = []
+
+    async def thread_archive(_self: Any, thread_id: str) -> None:
+        archived.append(thread_id)
+
+    codex.module.AsyncCodex.thread_archive = thread_archive
+    monkeypatch.setitem(sys.modules, "openai_codex", codex.module)
+    _bind(metadata, "codex", "codex-coder")
+    metadata["source"]["session_harness_checkpoint"] = _checkpoint(
+        "codex", "codex-coder", "source", {"thread_id": "thread-source"},
+    )
+
+    def broken_write(**_fields: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(external_harness_helpers, "update_session_metadata", broken_write)
+
+    with pytest.raises(OSError, match="disk full"):
+        await external_harness_helpers.fork_external_harness_session("source", "target")
+
+    assert archived == ["thread-forked"]
+    assert [config["env"]["PATH"] for config in codex.configs] == [os.environ["PATH"]] * 2
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")

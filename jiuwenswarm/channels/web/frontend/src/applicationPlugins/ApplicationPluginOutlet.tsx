@@ -138,6 +138,7 @@ function usePluginDesktop(frame: RefObject<HTMLIFrameElement | null>, contributi
   const grantsKey = JSON.stringify({
     externalLinks: contribution.external_links ?? [],
     sessionFiles: contribution.session_files === true,
+    commands: contribution.commands === true,
   });
   useEffect(() => {
     const api = window.jiuwenDesktop?.pluginDesktop;
@@ -146,6 +147,7 @@ function usePluginDesktop(frame: RefObject<HTMLIFrameElement | null>, contributi
     const grants: PluginDesktopGrants = {};
     if (parsed.externalLinks.length) grants.externalLinks = parsed.externalLinks;
     if (parsed.sessionFiles) grants.sessionFiles = true;
+    if (parsed.commands) grants.commands = true;
     if (!api || !element || !Object.keys(grants).length) return undefined;
     const frameKey = `${contribution.plugin_id}:${contribution.id}:${Math.random().toString(36).slice(2, 10)}`;
     const relay = createPluginDesktopRelay(api, {

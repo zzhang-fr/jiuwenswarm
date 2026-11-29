@@ -1,5 +1,7 @@
+const childProcess = require('node:child_process');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
+const { StringDecoder } = require('node:string_decoder');
 const nodePath = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { parseOriginPattern } = require('./application_pages.cjs');
@@ -13,6 +15,27 @@ const MAX_PATH = 4096;
 // Code editors whose address opens a file at a line, in order of preference. A file is never handed to openPath,
 // which could run it.
 const EDITORS = ['cursor', 'vscode', 'zed'];
+const MAX_COMMAND = 8192;
+const MAX_COMMANDS_PER_FRAME = 4;
+const OUTPUT_LIMIT_BYTES = 2 * 1024 * 1024;
+const KILL_GRACE_MS = 2000;
+const COMMAND_ID = /^[A-Za-z0-9-]{1,64}$/;
+// Variables of the desktop app's own process that a command the person runs does not inherit.
+const PRIVATE_ENV = /^(ELECTRON_|JIUWENSWARM_|NODE_OPTIONS$)|(KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)/i;
+
+/** The platform shell's start of a command line: a login shell on macOS and Linux, cmd.exe on Windows. */
+function shellCommand(command, platform = process.platform, env = process.env) {
+  if (platform === 'win32') {
+    // cmd.exe reads its own command line; with /s it strips the outer quotes and runs the rest as typed.
+    return { file: env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', `"${command}"`], windowsVerbatimArguments: true };
+  }
+  return { file: env.SHELL || '/bin/sh', args: ['-lc', command], windowsVerbatimArguments: false };
+}
+
+/** The environment a command starts with: the app's, without its own and secret-looking variables. */
+function commandEnvironment(env = process.env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !PRIVATE_ENV.test(name)));
+}
 
 /**
  * The https origins a plugin declares for the system browser: `https://host` or `https://host:port`. Only for one of
@@ -97,13 +120,88 @@ const NO_TRUST = { has: () => false, add: () => {} };
  * the plugin's manifest declares. This module checks each request again, asks the person where the action needs
  * it, and acts on it with the desktop's own services.
  */
-function createApplicationDesktop({ ipcMain, shell, dialog, app, getMainWindow, linkTrust = NO_TRUST }) {
+function createApplicationDesktop({
+  ipcMain, shell, dialog, app, getMainWindow, linkTrust = NO_TRUST, spawn = childProcess.spawn,
+}) {
   const frames = new Map();
+  // The folders the person chose for each plugin through the system dialog, for as long as the app runs.
+  const chosenFolders = new Map();
+  let commandSequence = 0;
   const handlers = [];
   const alive = window => window && !window.isDestroyed();
   const main = () => getMainWindow();
   const topFrame = (event, window) => alive(window) && event.sender === window.webContents
     && event.senderFrame === window.webContents.mainFrame;
+
+  function emit(frameKey, event) {
+    const owner = main();
+    if (alive(owner)) owner.webContents.send(`${CHANNEL}event`, { frameKey, event });
+  }
+
+  function stopCommand(running) {
+    if (running.stopping) return;
+    running.stopping = true;
+    const { child } = running;
+    try {
+      if (process.platform === 'win32') spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], { stdio: 'ignore' });
+      else process.kill(-child.pid, 'SIGTERM');
+    } catch {
+      child.kill('SIGTERM');
+    }
+    const timer = setTimeout(() => {
+      try { if (process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
+    }, KILL_GRACE_MS);
+    timer.unref?.();
+  }
+
+  function forget(frameKey) {
+    const frame = frames.get(frameKey);
+    if (!frame) return false;
+    for (const running of frame.commands?.values() ?? []) stopCommand(running);
+    frames.delete(frameKey);
+    return true;
+  }
+
+  function startCommand(frame, folder, command) {
+    commandSequence += 1;
+    const commandId = `c${commandSequence}-${Date.now().toString(36)}`;
+    const launch = shellCommand(command);
+    const child = spawn(launch.file, launch.args, {
+      cwd: folder,
+      env: commandEnvironment(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
+      windowsHide: true,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
+    });
+    const running = { child, bytes: 0, stopping: false, cancelled: false };
+    frame.commands.set(commandId, running);
+    const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') };
+    const output = (stream, text) => { if (text) emit(frame.key, { type: 'command', commandId, event: 'output', stream, chunk: text }); };
+    for (const stream of ['stdout', 'stderr']) {
+      child[stream]?.on('data', chunk => {
+        if (running.stopping) return;
+        const room = OUTPUT_LIMIT_BYTES - running.bytes;
+        running.bytes += chunk.length;
+        output(stream, decoders[stream].write(chunk.subarray(0, Math.max(room, 0))));
+        if (chunk.length > room) {
+          output('stderr', `\n[output limit reached at ${OUTPUT_LIMIT_BYTES} bytes]\n`);
+          stopCommand(running);
+        }
+      });
+    }
+    child.once('error', error => {
+      frame.commands.delete(commandId);
+      emit(frame.key, { type: 'command', commandId, event: 'error', message: String(error.message).slice(0, 300) });
+    });
+    child.once('close', (exitCode, signal) => {
+      frame.commands.delete(commandId);
+      if (!running.stopping) for (const stream of ['stdout', 'stderr']) output(stream, decoders[stream].end());
+      emit(frame.key, { type: 'command', commandId, event: 'exited', exitCode, signal });
+    });
+    emit(frame.key, { type: 'command', commandId, event: 'started', command });
+    return commandId;
+  }
 
   // The person confirms each address in a dialog of the desktop's own that names it and the plugin. For an origin
   // the plugin declares, the dialog offers to stop asking for that origin from that plugin.
@@ -124,6 +222,46 @@ function createApplicationDesktop({ ipcMain, shell, dialog, app, getMainWindow, 
   }
 
   const actions = {
+    // The person picks a folder in the system dialog; it becomes one the plugin's commands may run in.
+    async chooseFolder(frame, params) {
+      if (!frame.commands) throw new Error('ACTION_NOT_DECLARED');
+      if (Object.keys(params).length !== 0) throw new Error('SCHEMA_ERROR');
+      const owner = main();
+      if (!alive(owner)) return { folder: null };
+      const result = await dialog.showOpenDialog(owner, {
+        title: `Choose a folder for ${frame.pluginId}`,
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      const picked = result.canceled ? undefined : result.filePaths[0];
+      if (!picked) return { folder: null };
+      const folder = await fs.realpath(picked);
+      if (!chosenFolders.has(frame.pluginId)) chosenFolders.set(frame.pluginId, new Set());
+      chosenFolders.get(frame.pluginId).add(folder);
+      return { folder };
+    },
+    // Runs a command the person typed, in a folder the person chose for this plugin, and streams its output.
+    async runCommand(frame, params) {
+      if (!frame.commands) throw new Error('ACTION_NOT_DECLARED');
+      const { folder, command } = params;
+      if (Object.keys(params).sort().join(',') !== 'command,folder' || typeof folder !== 'string'
+        || typeof command !== 'string' || !command.trim() || command.length > MAX_COMMAND || command.includes('\0')
+        || (process.platform === 'win32' && /[\r\n]/.test(command))) throw new Error('SCHEMA_ERROR');
+      let real;
+      try { real = await fs.realpath(folder); } catch { throw new Error('FOLDER_NOT_CHOSEN'); }
+      if (!chosenFolders.get(frame.pluginId)?.has(real)) throw new Error('FOLDER_NOT_CHOSEN');
+      if (frame.commands.size >= MAX_COMMANDS_PER_FRAME) throw new Error('TOO_MANY_COMMANDS');
+      return { commandId: startCommand(frame, real, command.trim()) };
+    },
+    async cancelCommand(frame, params) {
+      if (!frame.commands) throw new Error('ACTION_NOT_DECLARED');
+      if (Object.keys(params).join(',') !== 'commandId' || typeof params.commandId !== 'string'
+        || !COMMAND_ID.test(params.commandId)) throw new Error('SCHEMA_ERROR');
+      const running = frame.commands.get(params.commandId);
+      if (!running || running.stopping) return { cancelled: false };
+      emit(frame.key, { type: 'command', commandId: params.commandId, event: 'cancelled' });
+      stopCommand(running);
+      return { cancelled: true };
+    },
     // The renderer names the session's folder, which it reads from Swarm's own session record.
     async openFile(frame, params) {
       if (!frame.sessionFiles) throw new Error('ACTION_NOT_DECLARED');
@@ -176,10 +314,15 @@ function createApplicationDesktop({ ipcMain, shell, dialog, app, getMainWindow, 
       || !PLUGIN_ID.test(pluginId) || !grants || typeof grants !== 'object') throw new Error('Invalid application desktop frame');
     const links = grants.externalLinks === undefined ? null : linkPatterns(grants.externalLinks);
     if (grants.externalLinks !== undefined && links === null) throw new Error('Invalid application desktop grant');
-    frames.delete(frameKey);
+    for (const name of ['sessionFiles', 'commands']) {
+      if (grants[name] !== undefined && typeof grants[name] !== 'boolean') throw new Error('Invalid application desktop grant');
+    }
+    forget(frameKey);
     if (frames.size >= MAX_FRAMES) throw new Error('TOO_MANY_FRAMES');
-    if (grants.sessionFiles !== undefined && typeof grants.sessionFiles !== 'boolean') throw new Error('Invalid application desktop grant');
-    frames.set(frameKey, { key: frameKey, pluginId, links, sessionFiles: grants.sessionFiles === true });
+    frames.set(frameKey, {
+      key: frameKey, pluginId, links, sessionFiles: grants.sessionFiles === true,
+      commands: grants.commands === true ? new Map() : null,
+    });
     return true;
   });
   register('request', async (frameKey, request) => {
@@ -189,17 +332,19 @@ function createApplicationDesktop({ ipcMain, shell, dialog, app, getMainWindow, 
       || !request.params || typeof request.params !== 'object' || Array.isArray(request.params)) throw new Error('SCHEMA_ERROR');
     return actions[request.action](frame, request.params);
   });
-  register('detach', frameKey => frames.delete(frameKey));
+  register('detach', frameKey => forget(frameKey));
 
   return {
-    closeAll() { frames.clear(); },
+    /** A frame's commands stop when the frame leaves, when the main window navigates and when its renderer exits. */
+    closeAll() { for (const key of [...frames.keys()]) forget(key); },
     dispose() {
-      frames.clear();
+      for (const key of [...frames.keys()]) forget(key);
       for (const channel of handlers.splice(0)) ipcMain.removeHandler(channel);
     },
   };
 }
 
 module.exports = {
-  createApplicationDesktop, createLinkTrust, editorUrl, externalUrl, insideFolder, linkPatterns,
+  createApplicationDesktop, commandEnvironment, createLinkTrust, editorUrl, externalUrl, insideFolder, linkPatterns,
+  shellCommand,
 };

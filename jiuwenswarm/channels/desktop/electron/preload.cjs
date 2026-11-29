@@ -56,6 +56,11 @@ const desktopApi = Object.freeze({
     attach: (frameKey, pluginId, grants) => invoke('desktop:plugin:attach', frameKey, pluginId, grants),
     request: (frameKey, request) => invoke('desktop:plugin:request', frameKey, request),
     detach: frameKey => invoke('desktop:plugin:detach', frameKey),
+    onEvent: callback => {
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('desktop:plugin:event', listener);
+      return () => ipcRenderer.removeListener('desktop:plugin:event', listener);
+    },
   }),
   launchId,
   apiBase: frontendOnly ? 'http://127.0.0.1:19000' : '',

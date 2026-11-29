@@ -6,7 +6,7 @@ const path = require('node:path');
 const desktop = require('../../jiuwenswarm/channels/desktop/electron/application_desktop.cjs');
 
 const {
-  createApplicationDesktop, editorUrl, externalUrl, insideFolder, linkPatterns,
+  createApplicationDesktop, commandEnvironment, editorUrl, externalUrl, insideFolder, linkPatterns, shellCommand,
 } = desktop;
 
 /** A link trust in memory, shaped as the desktop's file-backed one. */
@@ -15,12 +15,16 @@ function memoryTrust() {
   return { kept, has: (plugin, origin) => kept.has(`${plugin} ${origin}`), add: (plugin, origin) => kept.add(`${plugin} ${origin}`) };
 }
 
-function fixture({ answer = 1, checked = false, editors = ['vscode'], linkTrust = memoryTrust(), messageBox = null } = {}) {
+function fixture({
+  answer = 1, checked = false, editors = ['vscode'], pick = null, linkTrust = memoryTrust(), messageBox = null,
+} = {}) {
   const handlers = new Map();
   const opened = [];
   const asked = [];
   const revealed = [];
-  const owner = { isDestroyed: () => false, webContents: { mainFrame: {} } };
+  const sent = [];
+  const dialogs = [];
+  const owner = { isDestroyed: () => false, webContents: { mainFrame: {}, send: (channel, value) => sent.push({ channel, value }) } };
   const controller = createApplicationDesktop({
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler), removeHandler: channel => handlers.delete(channel) },
     shell: { openExternal: async url => { opened.push(url); }, showItemInFolder: file => { revealed.push(file); } },
@@ -30,13 +34,14 @@ function fixture({ answer = 1, checked = false, editors = ['vscode'], linkTrust 
         asked.push(options);
         return messageBox ? messageBox(options) : { response: answer, checkboxChecked: checked };
       },
+      showOpenDialog: async (_window, options) => { dialogs.push(options); return pick ? { canceled: false, filePaths: [pick] } : { canceled: true, filePaths: [] }; },
     },
     getMainWindow: () => owner,
     linkTrust,
   });
   const trusted = { sender: owner.webContents, senderFrame: owner.webContents.mainFrame };
   const call = (name, ...args) => handlers.get(`desktop:plugin:${name}`)(trusted, ...args);
-  return { handlers, call, owner, opened, asked, revealed, controller, linkTrust };
+  return { handlers, call, owner, opened, asked, revealed, sent, dialogs, controller, linkTrust };
 }
 
 const LINKS = { externalLinks: ['https://sign-in.example.com'] };
@@ -215,6 +220,78 @@ test('a file outside the folder, a folder, no editor or an undeclared grant is r
   await assert.rejects(call('request', 'f2', file(folder, 'src/calc.py')), /ACTION_NOT_DECLARED/);
   assert.throws(() => call('attach', 'f3', 'example-plugin', { sessionFiles: 'yes' }), /grant/);
   assert.equal(opened.length, 0);
+});
+
+const posix = { skip: process.platform === 'win32' ? 'POSIX shell' : false };
+const COMMANDS = { commands: true };
+const events = (sent, commandId) => sent.filter(item => item.value.event.commandId === commandId).map(item => item.value.event);
+async function finished(sent, commandId) {
+  for (let i = 0; i < 200; i += 1) {
+    if (events(sent, commandId).some(event => event.event === 'exited' || event.event === 'error')) return events(sent, commandId);
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw new Error(`command ${commandId} did not finish`);
+}
+
+test('the platform shell runs a command line as typed; the app keeps its own variables', () => {
+  assert.deepEqual(shellCommand('echo "a b"', 'linux', { SHELL: '/bin/bash' }), { file: '/bin/bash', args: ['-lc', 'echo "a b"'], windowsVerbatimArguments: false });
+  assert.deepEqual(shellCommand('echo "a b"', 'win32', {}), { file: 'cmd.exe', args: ['/d', '/s', '/c', '"echo "a b""'], windowsVerbatimArguments: true });
+  assert.deepEqual(Object.keys(commandEnvironment({ PATH: '/bin', HOME: '/h', ANTHROPIC_API_KEY: 'x', ELECTRON_RUN_AS_NODE: '1', JIUWENSWARM_X: '1', GH_TOKEN: 't' })), ['PATH', 'HOME']);
+});
+
+test('a command runs only in a folder the person chose for the plugin, and streams its output and exit', posix, async () => {
+  const { folder } = sessionFolder();
+  const { call, sent, dialogs } = fixture({ pick: folder });
+  await call('attach', 'f1', 'example-plugin', COMMANDS);
+  await assert.rejects(call('request', 'f1', { action: 'runCommand', params: { folder, command: 'echo hi' } }), /FOLDER_NOT_CHOSEN/);
+  assert.deepEqual(await call('request', 'f1', { action: 'chooseFolder', params: {} }), { folder });
+  assert.match(dialogs[0].title, /example-plugin/);
+  const { commandId } = await call('request', 'f1', { action: 'runCommand', params: { folder, command: 'echo "a b" && echo done > "quoted name.txt"' } });
+  const seen = await finished(sent, commandId);
+  assert.deepEqual(seen[0], { type: 'command', commandId, event: 'started', command: 'echo "a b" && echo done > "quoted name.txt"' });
+  assert.equal(seen.filter(event => event.event === 'output').map(event => event.chunk).join(''), 'a b\n');
+  assert.deepEqual(seen.at(-1), { type: 'command', commandId, event: 'exited', exitCode: 0, signal: null });
+  assert.equal(fs.readFileSync(path.join(folder, 'quoted name.txt'), 'utf8'), 'done\n');
+  const failed = await call('request', 'f1', { action: 'runCommand', params: { folder, command: 'exit 3' } });
+  assert.equal((await finished(sent, failed.commandId)).at(-1).exitCode, 3);
+  // Another plugin has not been given the folder.
+  await call('attach', 'f2', 'other-plugin', COMMANDS);
+  await assert.rejects(call('request', 'f2', { action: 'runCommand', params: { folder, command: 'echo hi' } }), /FOLDER_NOT_CHOSEN/);
+});
+
+test('a cancelled command stops, and a frame that goes away stops its commands', posix, async () => {
+  const { folder } = sessionFolder();
+  const { call, sent } = fixture({ pick: folder });
+  await call('attach', 'f1', 'example-plugin', COMMANDS);
+  await call('request', 'f1', { action: 'chooseFolder', params: {} });
+  const { commandId } = await call('request', 'f1', { action: 'runCommand', params: { folder, command: 'sleep 30' } });
+  assert.deepEqual(await call('request', 'f1', { action: 'cancelCommand', params: { commandId } }), { cancelled: true });
+  const seen = await finished(sent, commandId);
+  assert.ok(seen.some(event => event.event === 'cancelled'));
+  assert.equal(seen.at(-1).signal, 'SIGTERM');
+  const second = await call('request', 'f1', { action: 'runCommand', params: { folder, command: 'sleep 30' } });
+  await call('detach', 'f1');
+  assert.equal((await finished(sent, second.commandId)).at(-1).event, 'exited');
+});
+
+test('a cancelled dialog gives no folder; undeclared, malformed or excess commands are refused', posix, async () => {
+  const { folder } = sessionFolder();
+  const { call } = fixture();
+  await call('attach', 'f1', 'example-plugin', COMMANDS);
+  assert.deepEqual(await call('request', 'f1', { action: 'chooseFolder', params: {} }), { folder: null });
+  await assert.rejects(call('request', 'f1', { action: 'chooseFolder', params: { folder } }), /SCHEMA_ERROR/);
+  await assert.rejects(call('request', 'f1', { action: 'runCommand', params: { folder, command: '  ' } }), /SCHEMA_ERROR/);
+  await assert.rejects(call('request', 'f1', { action: 'runCommand', params: { folder, command: 'x'.repeat(9000) } }), /SCHEMA_ERROR/);
+  await assert.rejects(call('request', 'f1', { action: 'cancelCommand', params: { commandId: 'c1;rm' } }), /SCHEMA_ERROR/);
+  assert.deepEqual(await call('request', 'f1', { action: 'cancelCommand', params: { commandId: 'c99' } }), { cancelled: false });
+  await call('attach', 'f2', 'example-plugin', LINKS);
+  await assert.rejects(call('request', 'f2', { action: 'chooseFolder', params: {} }), /ACTION_NOT_DECLARED/);
+  const busy = fixture({ pick: folder });
+  await busy.call('attach', 'f1', 'example-plugin', COMMANDS);
+  await busy.call('request', 'f1', { action: 'chooseFolder', params: {} });
+  for (let i = 0; i < 4; i += 1) await busy.call('request', 'f1', { action: 'runCommand', params: { folder, command: 'sleep 30' } });
+  await assert.rejects(busy.call('request', 'f1', { action: 'runCommand', params: { folder, command: 'sleep 30' } }), /TOO_MANY_COMMANDS/);
+  busy.controller.closeAll('workspace_navigation');
 });
 
 test('dispose removes the channels', () => {

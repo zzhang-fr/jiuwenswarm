@@ -167,12 +167,20 @@ web front end):
 | --- | --- | --- | --- |
 | `openExternal` | `{url}` | `external_links`: `https://host[:port]` origins | hands an `https` address to the system browser once the person agrees in the desktop's dialog, which names the exact address and the plugin. For a declared origin the dialog offers "Don't ask again for <origin> from this plugin", kept per plugin and origin in `application-plugin-links.json` of the app's data folder; an undeclared origin is asked every time. Answers `{opened}`; a frame that went away while the person answered gets `FRAME_NOT_ATTACHED`, and nothing is recorded or opened |
 | `openFile` | `{sessionId, path, line, reveal}` | `session_files: true` | takes only the session the host shows the frame for; another session, or a frame shown for no session (the app section that draws a plugin page today), is refused with `SESSION_NOT_BOUND`. Opens a file of the session's folder (`project_dir` of Swarm's session record, which the renderer reads) in the person's code editor at the line (Cursor, VS Code or Zed, through its address), or shows it in the file manager; a path that leads outside the folder, links resolved, is refused |
+| `chooseFolder` | `{}` | `commands: true` | asks the person for a folder in the system dialog, titled with the plugin's name; answers `{folder}` (`null` when cancelled) and keeps the folder as one this plugin's commands may run in while the app runs |
+| `runCommand` | `{folder, command}` | `commands: true` | runs the command line in the platform shell (`$SHELL -lc`, or `cmd.exe /d /s /c`) in a folder the person chose for this plugin, with the app's environment less its own and secret-looking variables; answers `{commandId}` and reports `{type: "command", commandId, event}` messages: `started`, `output` (`stream`, `chunk`, at most 2 MiB in all), `exited` (`exitCode`, `signal`), `cancelled`, `error` |
+| `cancelCommand` | `{commandId}` | `commands: true` | stops a running command and its process group; answers `{cancelled}` |
 
 The renderer that drew the frame accepts a message only from that frame, only
-for a granted action, and calls `application_desktop.cjs` through
+for a granted action, and, for `openFile`, `chooseFolder` and `runCommand`, only
+while the person's own input in the frame is active (transient user activation),
+which keeps a page from asking unprompted; the desktop's own dialogs authorize.
+It calls `application_desktop.cjs` through
 `jiuwenDesktop.pluginDesktop`. The main process accepts those calls only from the
-main window's main frame and checks each request again. The protocol passes
-nothing of `jiuwenDesktop` to the plugin page.
+main window's main frame and checks each request again. A frame's commands stop
+when the frame leaves the page, when a new document loads in it, when the main
+window navigates and when its renderer exits. The protocol passes nothing of
+`jiuwenDesktop` to the plugin page.
 
 Regression checks: `npm run test:application-desktop` from this directory and
 `npm run test:plugin-desktop` from the frontend directory.

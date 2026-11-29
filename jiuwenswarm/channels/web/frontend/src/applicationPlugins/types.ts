@@ -22,6 +22,8 @@ export interface ApplicationPluginContribution {
   external_links?: string[];
   /** Whether the plugin may open a file of a session's folder in the person's code editor, in the desktop app. */
   session_files?: boolean;
+  /** Whether the plugin may run a command the person types in a folder the person chose, in the desktop app. */
+  commands?: boolean;
   position: number;
 }
 

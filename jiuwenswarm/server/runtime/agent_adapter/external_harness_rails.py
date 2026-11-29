@@ -21,7 +21,10 @@ agent to run on. This module raises their hooks for such a session:
 * ``after_model_call`` and ``after_invoke`` when the turn ends. The result of
   ``after_invoke`` is ``{"result_type": "answer", "output": <reply>}`` for a
   finished turn and ``{"result_type": "error", ...}`` for a failed one; a turn
-  the person stopped also carries ``"stopped": True``.
+  the person stopped also carries ``"stopped": True``. A turn a rail refused
+  in ``before_invoke`` ends with ``after_invoke`` on every rail, carrying
+  ``"refused": True``, and no ``after_model_call``. Each hook of each rail
+  runs on its own, so one that fails does not keep the others from running.
 * ``before_tool_call`` again when the session asks the person about a call
   (a session whose permission mode asks): ``extra["external_harness"]``
   then carries ``approval``, ``{"request_id": ..., "suggestions": [...]}``
@@ -481,7 +484,13 @@ class ExternalHarnessRails:
                     session_id,
                     exc,
                 )
-                return str(exc) or type(exc).__name__
+                reason = str(exc) or type(exc).__name__
+                # Every rail sees the end of a turn it saw start, as on a DeepAgent:
+                # a refused turn ends with after_invoke and no model call.
+                await self._end_hooks(
+                    session_id, {"result_type": "error", "output": reason, "refused": True}, reply=None
+                )
+                return reason
         state = self._state(session_id)
         texts = ctx.extra.get(EXTRA_KEY, {}).get("context") or []
         state.context = "\n\n".join(str(text) for text in texts if str(text).strip())
@@ -506,23 +515,31 @@ class ExternalHarnessRails:
         result: dict[str, Any] = {"result_type": "answer" if kind == "finished" else "error", "output": reply}
         if kind == "aborted":
             result["stopped"] = True
+        await self._end_hooks(session_id, result, reply=reply)
+
+    async def _end_hooks(self, session_id: str, result: dict[str, Any], *, reply: str | None) -> None:
+        """Raise ``after_model_call`` (when a model call ran) and ``after_invoke`` on every rail.
+
+        Each hook of each rail runs on its own: a rail whose ``after_model_call``
+        fails still gets its ``after_invoke``, and the other rails get both.
+        """
         for rail in self.rails:
-            try:
-                await rail.after_model_call(
-                    self._context(session_id, ModelCallInputs(response=_Reply(content=reply)))
-                )
-                await rail.after_invoke(
-                    self._context(
+            hooks: list[tuple[str, Any]] = []
+            if reply is not None:
+                hooks.append(("after_model_call", ModelCallInputs(response=_Reply(content=reply))))
+            hooks.append(
+                ("after_invoke", InvokeInputs(query=None, conversation_id=session_id, result=dict(result), depth=0))
+            )
+            for name, inputs in hooks:
+                try:
+                    await getattr(rail, name)(self._context(session_id, inputs))
+                except Exception:
+                    logger.exception(
+                        "[ExternalHarnessRails] %s %s failed at the end of the turn of session %s",
+                        type(rail).__name__,
+                        name,
                         session_id,
-                        InvokeInputs(query=None, conversation_id=session_id, result=dict(result), depth=0),
                     )
-                )
-            except Exception:
-                logger.exception(
-                    "[ExternalHarnessRails] %s failed at the end of the turn of session %s",
-                    type(rail).__name__,
-                    session_id,
-                )
 
     async def before_tool_call(
         self,

@@ -65,6 +65,8 @@ class RecordingRail:
 
     async def after_model_call(self, ctx: Any) -> None:
         self.events.append(("after_model_call", ctx.inputs.response.content))
+        if "after_model_call" in self.raise_in:
+            raise RuntimeError("model end broke")
 
     async def after_invoke(self, ctx: Any) -> None:
         self.events.append(("after_invoke", ctx.inputs.result))
@@ -397,6 +399,27 @@ async def test_a_rail_that_raises_refuses_the_turn() -> None:
 
     assert await rails.turn_start("session-1", "hello") == "not now"
     assert not rails.turn_is_open("session-1")
+    # The refused turn still ends for the rail, with no model call.
+    assert rail.events == [
+        ("before_invoke", "hello"),
+        ("after_invoke", {"result_type": "error", "output": "not now", "refused": True}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_end_hook_does_not_keep_the_others_from_running() -> None:
+    first, second = RecordingRail(), RecordingRail()
+    first.raise_in.add("after_model_call")
+    rails = _rails_with(first)
+    rails._rails["second"] = second  # pylint: disable=protected-access
+    second.init(rails.host)
+    assert await rails.turn_start("session-1", "hello") is None
+
+    await rails.turn_end("session-1", "done", kind="finished")
+
+    finished = {"result_type": "answer", "output": "done"}
+    assert first.events[-2:] == [("after_model_call", "done"), ("after_invoke", finished)]
+    assert second.events[-2:] == [("after_model_call", "done"), ("after_invoke", finished)]
 
 
 def test_rails_follow_the_enabled_extensions(monkeypatch: pytest.MonkeyPatch) -> None:

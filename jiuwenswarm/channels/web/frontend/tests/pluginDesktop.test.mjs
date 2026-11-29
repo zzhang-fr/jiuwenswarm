@@ -55,12 +55,16 @@ test('answers ready with the granted actions and relays a request the person sta
   assert.deepEqual(calls.at(-1), ['detach', 'plugin:page:k1']);
 });
 
-test('refuses a request without the person\'s input, from another source, or malformed', async () => {
-  const { relay, calls, posted, target, settle, setActive } = harness({ activated: false });
+test('relays openExternal without the parent page\'s user activation: the desktop asks the person', async () => {
+  const { relay, calls, posted, target, settle } = harness({ activated: false });
   relay.onMessage({ source: target, data: request(8, 'openExternal', { url: 'https://sign-in.example.com/x' }) });
   await settle();
-  assert.equal(posted.at(-1).error.code, 'NO_USER_ACTIVATION');
-  setActive(true);
+  assert.deepEqual(posted.at(-1), { protocol: PLUGIN_DESKTOP_PROTOCOL, version: 1, type: 'result', id: 8, ok: true, value: { opened: true } });
+  assert.equal(calls.filter(call => call[0] === 'request').length, 1);
+});
+
+test('refuses a request from another source, or malformed', async () => {
+  const { relay, calls, posted, target, settle } = harness();
   relay.onMessage({ source: {}, data: request(9, 'openExternal', { url: 'https://sign-in.example.com/x' }) });
   relay.onMessage({ source: target, data: request(10, 'evaluate', { code: '1' }) });
   await settle();

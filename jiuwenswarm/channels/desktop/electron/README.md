@@ -165,11 +165,10 @@ web front end):
 
 | Action | Params | Manifest grant | What the host does |
 | --- | --- | --- | --- |
-| `openExternal` | `{url}` | `external_links`: `https://host[:port]` origins | hands an `https` address to the system browser: a declared origin at once, any other once the person agrees in a dialog that names the address and the plugin; answers `{opened}` |
+| `openExternal` | `{url}` | `external_links`: `https://host[:port]` origins | hands an `https` address to the system browser once the person agrees in the desktop's dialog, which names the exact address and the plugin. For a declared origin the dialog offers "Don't ask again for <origin> from this plugin", kept per plugin and origin in `application-plugin-links.json` of the app's data folder; an undeclared origin is asked every time. Answers `{opened}` |
 
 The renderer that drew the frame accepts a message only from that frame, only
-for a granted action, and only while the person's own input in the frame is
-active (transient user activation), and calls `application_desktop.cjs` through
+for a granted action, and calls `application_desktop.cjs` through
 `jiuwenDesktop.pluginDesktop`. The main process accepts those calls only from the
 main window's main frame and checks each request again. The protocol passes
 nothing of `jiuwenDesktop` to the plugin page.

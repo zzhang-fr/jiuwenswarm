@@ -2,9 +2,10 @@
  * Desktop actions an application plugin's frame asks for, in the desktop app.
  *
  * The plugin page asks by postMessage, in the shape of the presentation window's protocol. The renderer that drew the
- * frame accepts a message only from that frame, only for an action the plugin's manifest declares, and only while the
- * person's own input in the frame is active (transient user activation, which the frame's input gives its ancestors
- * as well). It hands the request to the desktop app, which checks it again and acts. The plugin page receives
+ * frame accepts a message only from that frame and only for an action the plugin's manifest declares. It hands the
+ * request to the desktop app, which checks it again, asks the person in a dialog of its own where the action needs
+ * it, and acts. The renderer's view of the person's input (transient user activation) authorizes nothing; an
+ * action whose rule asks for it is refused without it, to keep a page from asking unprompted. The plugin page receives
  * results by postMessage and nothing else. A plugin page posts `ready` first; the host answers `ready` with the
  * actions it takes from this frame.
  */
@@ -45,11 +46,11 @@ interface ActionRule {
 }
 
 const ACTIONS: Record<string, ActionRule> = {
-  // Hands an https address to the system browser (a declared origin at once, any other once the person agrees).
+  // Hands an https address to the system browser once the person confirms it in the desktop's own dialog.
   openExternal: {
     granted: grants => Boolean(grants.externalLinks?.length),
     params: p => keysOf(p) === 'url' && typeof p.url === 'string' && p.url.length <= 4096 && /^https:\/\//i.test(p.url),
-    personal: true,
+    personal: false,
   },
 };
 

@@ -1,3 +1,5 @@
+const fsSync = require('node:fs');
+const nodePath = require('node:path');
 const { parseOriginPattern } = require('./application_pages.cjs');
 
 const CHANNEL = 'desktop:plugin:';
@@ -6,7 +8,10 @@ const FRAME_KEY = /^[A-Za-z0-9_.:-]{1,200}$/;
 const PLUGIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 const MAX_URL = 4096;
 
-/** The https origins a plugin may hand to the system browser without asking: `https://host` or `https://host:port`. */
+/**
+ * The https origins a plugin declares for the system browser: `https://host` or `https://host:port`. Only for one of
+ * them does the confirmation offer "Don't ask again".
+ */
 function linkPatterns(origins) {
   if (!Array.isArray(origins) || origins.length > 32) return null;
   const patterns = origins.map(parseOriginPattern);
@@ -30,11 +35,43 @@ function declared(url, patterns) {
 }
 
 /**
- * Desktop actions an application plugin's frame asks for: the renderer that drew the frame relays them, only for
- * a request the person's own input started in that frame, and only those the plugin's manifest declares. This module
- * checks each request again and acts on it with the desktop's own services.
+ * The origins the person said not to be asked about again, per plugin, kept in a JSON file of the desktop's own
+ * data folder: `{version: 1, plugins: {<plugin id>: [<origin>, ...]}}`. A file that cannot be read counts as empty;
+ * the confirmation then shows again.
  */
-function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow }) {
+function createLinkTrust(file) {
+  let plugins = {};
+  try {
+    const data = JSON.parse(fsSync.readFileSync(file, 'utf8'));
+    if (data && data.version === 1 && data.plugins && typeof data.plugins === 'object') plugins = data.plugins;
+  } catch {
+    plugins = {};
+  }
+  const listed = pluginId => (Array.isArray(plugins[pluginId]) ? plugins[pluginId] : []);
+  return {
+    has: (pluginId, origin) => Object.hasOwn(plugins, pluginId) && listed(pluginId).includes(origin),
+    add(pluginId, origin) {
+      if (listed(pluginId).includes(origin)) return;
+      plugins = { ...plugins, [pluginId]: [...listed(pluginId), origin] };
+      try {
+        fsSync.mkdirSync(nodePath.dirname(file), { recursive: true });
+        fsSync.writeFileSync(file, JSON.stringify({ version: 1, plugins }, null, 2), { mode: 0o600 });
+      } catch {
+        // Kept for this run only; the confirmation shows again after a restart.
+      }
+    },
+  };
+}
+
+/** A trust that remembers nothing: every address is confirmed. */
+const NO_TRUST = { has: () => false, add: () => {} };
+
+/**
+ * Desktop actions an application plugin's frame asks for: the renderer that drew the frame relays them, only those
+ * the plugin's manifest declares. This module checks each request again, asks the person where the action needs
+ * it, and acts on it with the desktop's own services.
+ */
+function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow, linkTrust = NO_TRUST }) {
   const frames = new Map();
   const handlers = [];
   const alive = window => window && !window.isDestroyed();
@@ -42,10 +79,12 @@ function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow }) {
   const topFrame = (event, window) => alive(window) && event.sender === window.webContents
     && event.senderFrame === window.webContents.mainFrame;
 
-  async function confirmLink(frame, url) {
+  // The person confirms each address in a dialog of the desktop's own that names it and the plugin. For an origin
+  // the plugin declares, the dialog offers to stop asking for that origin from that plugin.
+  async function confirmLink(frame, url, rememberable) {
     const owner = main();
-    if (!alive(owner)) return false;
-    const { response } = await dialog.showMessageBox(owner, {
+    if (!alive(owner)) return { open: false, remember: false };
+    const { response, checkboxChecked } = await dialog.showMessageBox(owner, {
       type: 'question',
       buttons: ['Open', 'Cancel'],
       defaultId: 1,
@@ -53,8 +92,9 @@ function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow }) {
       noLink: true,
       message: 'Open this address in your browser?',
       detail: `${url.href}\n\nAsked by the plugin ${frame.pluginId}.`,
+      ...(rememberable ? { checkboxLabel: `Don't ask again for ${url.origin} from this plugin`, checkboxChecked: false } : {}),
     });
-    return response === 0;
+    return { open: response === 0, remember: rememberable && response === 0 && checkboxChecked === true };
   }
 
   const actions = {
@@ -63,8 +103,14 @@ function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow }) {
       const keys = Object.keys(params).sort().join(',');
       const url = keys === 'url' ? externalUrl(params.url) : null;
       if (!url) throw new Error('SCHEMA_ERROR');
-      // A declared origin opens at once; any other https address opens once the person agrees.
-      if (!declared(url, frame.links) && !(await confirmLink(frame, url))) return { opened: false };
+      // Every address opens only once the person agrees, unless the person chose not to be asked again for this
+      // declared origin from this plugin. An undeclared origin is never remembered.
+      const rememberable = declared(url, frame.links);
+      if (!(rememberable && linkTrust.has(frame.pluginId, url.origin))) {
+        const answer = await confirmLink(frame, url, rememberable);
+        if (!answer.open) return { opened: false };
+        if (answer.remember) linkTrust.add(frame.pluginId, url.origin);
+      }
       await shell.openExternal(url.href);
       return { opened: true };
     },
@@ -107,4 +153,4 @@ function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow }) {
   };
 }
 
-module.exports = { createApplicationDesktop, externalUrl, linkPatterns };
+module.exports = { createApplicationDesktop, createLinkTrust, externalUrl, linkPatterns };

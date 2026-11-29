@@ -1260,15 +1260,18 @@ def _existing_session_worktree(project: Path, session_id: str) -> Path | None:
     return folder
 
 
-def _session_worktree(project: Path, session_id: str) -> Path:
+def _session_worktree(project: Path, session_id: str, branch: str = "") -> Path:
     """The session's linked Git worktree of ``project``, made on first use.
 
     The worktree is the session's own workspace folder, checked out detached at
     the project's ``HEAD``, so that the session's changes and commits stay out
-    of the project's working tree. A project that is not a Git repository is
-    used as it is. Every other case that keeps the session from its own
+    of the project's working tree. With ``branch`` the worktree is checked out
+    on that branch instead: a branch the project already has, or a new one
+    started at the project's ``HEAD``. A project that is not a Git repository
+    is used as it is. Every other case that keeps the session from its own
     worktree raises ``ValueError``: git is missing, fails or times out, the
-    repository has no commit, or the session folder holds other files.
+    repository has no commit, the branch name is not valid, or the session
+    folder holds other files.
 
     The function blocks while git runs; async callers run it in a thread.
     """
@@ -1289,6 +1292,15 @@ def _session_worktree(project: Path, session_id: str) -> Path:
     )
     if head.returncode != 0:
         raise ValueError(f"the project {project} has no commit yet; a worktree needs one")
+    checkout = ["--detach", str(folder), "HEAD"]
+    if branch:
+        valid = _run_project_git(project, ["check-ref-format", "--branch", branch], _GIT_PROBE_TIMEOUT_SEC)
+        if valid.returncode != 0 or valid.stdout.strip() != branch:
+            raise ValueError(f"{branch!r} is not a valid branch name")
+        known = _run_project_git(
+            project, ["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], _GIT_PROBE_TIMEOUT_SEC
+        )
+        checkout = [str(folder), branch] if known.returncode == 0 else ["-b", branch, str(folder), "HEAD"]
     if folder.exists() and any(folder.iterdir()):
         raise ValueError(f"the session folder {folder} is not empty; it cannot hold a worktree")
     folder.parent.mkdir(parents=True, exist_ok=True)
@@ -1297,7 +1309,7 @@ def _session_worktree(project: Path, session_id: str) -> Path:
     try:
         made = _run_project_git(
             project,
-            ["worktree", "add", "--detach", str(folder), "HEAD"],
+            ["worktree", "add", *checkout],
             _GIT_WORKTREE_ADD_TIMEOUT_SEC,
         )
     except ValueError:
@@ -1315,8 +1327,12 @@ def _bind_external_workspace(adapter: Any, inputs: dict[str, Any]) -> None:
     A request with ``project_worktree`` asks for the session to work in a
     linked worktree of its project (``_external_workspace``).
     """
-    if inputs.get("project_worktree") is True:
+    project_worktree = inputs.get("project_worktree")
+    if project_worktree is True:
         adapter._project_worktree = True  # pylint: disable=protected-access
+    elif isinstance(project_worktree, str) and project_worktree.strip():
+        # The name of the branch the session's worktree is on.
+        adapter._project_worktree = project_worktree.strip()  # pylint: disable=protected-access
     if str(getattr(adapter, "_project_dir", "") or "").strip():
         return
     project_dir = inputs.get("project_dir")
@@ -1331,8 +1347,11 @@ def _external_workspace(adapter: Any, session_id: str) -> Path:
     project_dir = str(getattr(adapter, "_project_dir", "") or "").strip()
     if project_dir:
         project = Path(project_dir).expanduser().resolve(strict=False)
-        if getattr(adapter, "_project_worktree", False) is True:
+        worktree = getattr(adapter, "_project_worktree", False)
+        if worktree is True:
             return _session_worktree(project, session_id)
+        if isinstance(worktree, str) and worktree:
+            return _session_worktree(project, session_id, worktree)
         # A session that works in a worktree stays there, also when the
         # request does not ask for it again, as after a restart.
         return _existing_session_worktree(project, session_id) or project

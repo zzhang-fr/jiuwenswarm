@@ -2351,8 +2351,9 @@ class JiuWenSwarm:
             inputs["project_dir"] = project_dir
         if cwd:
             inputs["cwd"] = cwd
-        if params.get("project_worktree") is True:
-            inputs["project_worktree"] = True
+        project_worktree = params.get("project_worktree")
+        if project_worktree is True or (isinstance(project_worktree, str) and project_worktree.strip()):
+            inputs["project_worktree"] = project_worktree
 
         run = params.get("run")
         if run:

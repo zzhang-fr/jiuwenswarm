@@ -134,6 +134,34 @@ def test_a_worktree_whose_git_directory_cannot_be_read_is_reported_invalid(
     assert "worktree_dir" not in payload
 
 
+@pytest.mark.parametrize(
+    "project_dir, failure",
+    [
+        ("~no-such-user-for-worktree-tests/repo", None),
+        ("/work/re\x00po", None),
+        ("/work/repo", OSError("resolve failed")),
+        ("/work/repo", RuntimeError("Symlink loop")),
+    ],
+)
+def test_a_project_path_that_does_not_resolve_is_reported_invalid(
+    sessions, monkeypatch, project_dir, failure
+):
+    (sessions / "s8").mkdir(parents=True)
+    (sessions / "s8" / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
+    if failure is not None:
+        def resolve(self, strict=False):
+            raise failure
+
+        monkeypatch.setattr(session_worktree.Path, "resolve", resolve)
+    payload = {"session_id": "s8", "project_dir": project_dir}
+
+    session_worktree.add_session_worktree("s8", payload)
+
+    assert payload["worktree_invalid"] is True
+    assert payload["worktree_error"]
+    assert "worktree_dir" not in payload
+
+
 @needs_git
 @pytest.mark.asyncio
 async def test_both_metadata_handlers_report_the_worktree(

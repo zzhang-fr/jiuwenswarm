@@ -53,11 +53,13 @@ def session_worktree_dir(session_id: str, metadata: dict[str, Any]) -> str | Non
         _existing_session_worktree,
     )
 
-    project = Path(project_dir.strip()).expanduser().resolve(strict=False)
     try:
+        # Normalizing the project path can fail too: an unknown `~user`, a
+        # link loop, a null byte. The worktree is then reported invalid.
+        project = Path(project_dir.strip()).expanduser().resolve(strict=False)
         folder = _existing_session_worktree(project, session_id)
-    except (OSError, ValueError) as exc:
-        raise InvalidSessionWorktree(str(exc)) from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise InvalidSessionWorktree(str(exc) or type(exc).__name__) from exc
     if folder is None:
         # The folder has a `.git` file, but no Git directory can be read from it.
         raise InvalidSessionWorktree(

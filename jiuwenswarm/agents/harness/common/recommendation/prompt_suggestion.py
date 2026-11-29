@@ -176,6 +176,13 @@ class SuggestionFinishedByRail(Exception):
     """A ``before_model_call`` rail finished the suggestion's model call before it was sent."""
 
 
+@dataclass(frozen=True)
+class _Sent:
+    """The outcome of a suggestion request the model answered."""
+
+    reply: Any
+
+
 class _RailedSuggestionCall:
     """Send a suggestion request through the agent's model-call rails, as its turn's calls are."""
 
@@ -184,7 +191,7 @@ class _RailedSuggestionCall:
         after=AgentCallbackEvent.AFTER_MODEL_CALL,
         on_exception=AgentCallbackEvent.ON_MODEL_EXCEPTION,
     )
-    async def send(self, ctx: AgentCallbackContext, call: _MainCall) -> Any:
+    async def send(self, ctx: AgentCallbackContext, call: _MainCall) -> _Sent:
         # A rail may have rewritten the request; the model gets what the rails left.
         reply = await call.llm.invoke(
             model=call.model,
@@ -193,7 +200,7 @@ class _RailedSuggestionCall:
             **call.parameters,
         )
         ctx.inputs.response = reply
-        return reply
+        return _Sent(reply)
 
 
 _RAILED_CALL = _RailedSuggestionCall()
@@ -233,7 +240,8 @@ class _MainCall:
         """Send ``messages`` with exactly the parent call's model, tools and parameters.
 
         The request passes the agent's ``before_model_call``, ``after_model_call`` and
-        ``on_model_exception`` rails, marked ``ctx.extra["call_kind"] == "prompt_suggestion"``.
+        ``on_model_exception`` rails, marked ``ctx.extra["call_kind"] == "prompt_suggestion"``,
+        in one attempt: a retry a rail asks for is not made.
 
         Raises:
             SuggestionFinishedByRail: A ``before_model_call`` rail finished the call unsent.
@@ -251,10 +259,14 @@ class _MainCall:
             inputs=ModelCallInputs(messages=list(messages), tools=self.tools),
             extra={CALL_KIND_KEY: PROMPT_SUGGESTION_CALL},
         )
-        reply = await _RAILED_CALL.send(ctx, self)
-        if reply is not ctx.inputs.response:
+        # One attempt per request: a retry an on_model_exception rail asks for would send a
+        # request beyond the suggestion's iteration limit and outside its usage record.
+        outcome = await _RAILED_CALL.send(ctx, self, _rail_max_attempts=1)
+        if not isinstance(outcome, _Sent):
+            # A before_model_call rail finished the call; nothing was sent.
             raise SuggestionFinishedByRail()
-        return reply
+        # An after_model_call rail may have replaced the answer; the suggestion reads what the rails left.
+        return ctx.inputs.response if ctx.inputs.response is not None else outcome.reply
 
     async def fork(self, instruction: str) -> Any:
         """Send the call again unchanged, then its answer and ``instruction`` as one user message.

@@ -24,7 +24,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from openjiuwen.core.foundation.llm import ToolMessage, UserMessage
-from openjiuwen.core.single_agent.rail.base import AgentCallbackContext, AgentRail
+from openjiuwen.core.single_agent.rail.base import (
+    AgentCallbackContext,
+    AgentCallbackEvent,
+    AgentRail,
+    ModelCallInputs,
+    rail,
+)
 
 from jiuwenswarm.common.schema.message import Message
 from jiuwenswarm.common.utils import get_agent_workspace_dir
@@ -161,6 +167,38 @@ def filter_suggestion(text: str) -> str | None:
     return None
 
 
+# A rail tells the suggestion's model calls from the turn's by this mark in ``ctx.extra``.
+CALL_KIND_KEY = "call_kind"
+PROMPT_SUGGESTION_CALL = "prompt_suggestion"
+
+
+class SuggestionFinishedByRail(Exception):
+    """A ``before_model_call`` rail finished the suggestion's model call before it was sent."""
+
+
+class _RailedSuggestionCall:
+    """Send a suggestion request through the agent's model-call rails, as its turn's calls are."""
+
+    @rail(
+        before=AgentCallbackEvent.BEFORE_MODEL_CALL,
+        after=AgentCallbackEvent.AFTER_MODEL_CALL,
+        on_exception=AgentCallbackEvent.ON_MODEL_EXCEPTION,
+    )
+    async def send(self, ctx: AgentCallbackContext, call: _MainCall) -> Any:
+        # A rail may have rewritten the request; the model gets what the rails left.
+        reply = await call.llm.invoke(
+            model=call.model,
+            messages=ctx.inputs.messages,
+            tools=ctx.inputs.tools or None,
+            **call.parameters,
+        )
+        ctx.inputs.response = reply
+        return reply
+
+
+_RAILED_CALL = _RailedSuggestionCall()
+
+
 @dataclass(frozen=True)
 class _MainCall:
     """src-raw's CacheSafeParams: the turn's last main model call as sent, with its answer."""
@@ -175,6 +213,9 @@ class _MainCall:
     parameters: dict[str, Any] = field(default_factory=dict)
     # The session was in plan mode, where the turns discuss a plan not yet approved.
     planning: bool = False
+    # The agent and session of the call, whose model-call rails the suggestion's calls pass.
+    agent: Any = None
+    session: Any = None
 
     def uncached_tokens(self) -> int | None:
         usage = getattr(self.answer, "usage_metadata", None)
@@ -189,13 +230,31 @@ class _MainCall:
         return None if usage is None else usage.output_tokens
 
     async def invoke(self, messages: list[Any]) -> Any:
-        """Send ``messages`` with exactly the parent call's model, tools and parameters."""
-        return await self.llm.invoke(
-            model=self.model,
-            messages=messages,
-            tools=self.tools or None,
-            **self.parameters,
+        """Send ``messages`` with exactly the parent call's model, tools and parameters.
+
+        The request passes the agent's ``before_model_call``, ``after_model_call`` and
+        ``on_model_exception`` rails, marked ``ctx.extra["call_kind"] == "prompt_suggestion"``.
+
+        Raises:
+            SuggestionFinishedByRail: A ``before_model_call`` rail finished the call unsent.
+        """
+        if getattr(self.agent, "agent_callback_manager", None) is None:
+            return await self.llm.invoke(
+                model=self.model,
+                messages=messages,
+                tools=self.tools or None,
+                **self.parameters,
+            )
+        ctx = AgentCallbackContext(
+            agent=self.agent,
+            session=self.session,
+            inputs=ModelCallInputs(messages=list(messages), tools=self.tools),
+            extra={CALL_KIND_KEY: PROMPT_SUGGESTION_CALL},
         )
+        reply = await _RAILED_CALL.send(ctx, self)
+        if reply is not ctx.inputs.response:
+            raise SuggestionFinishedByRail()
+        return reply
 
     async def fork(self, instruction: str) -> Any:
         """Send the call again unchanged, then its answer and ``instruction`` as one user message.
@@ -415,6 +474,14 @@ class PromptSuggestionForks:
             _record(epoch, "prompt_suggestion_generation", session_id, request_id, suggestion_id,
                     outcome="cancelled", latency_ms=round((time.monotonic() - started) * 1000), **record)
             raise
+        except SuggestionFinishedByRail:
+            record["missing_provider_receipts"] -= 1
+            record["usage_complete"] = all(receipt["provider_response_id"] and receipt["usage"] is not None
+                                            for receipt in receipts)
+            _record(epoch, "prompt_suggestion_generation", session_id, request_id, suggestion_id,
+                    outcome="suppressed", reason="rail_finished",
+                    latency_ms=round((time.monotonic() - started) * 1000), **record)
+            return
         except Exception as exc:  # noqa: BLE001
             logger.warning("[PromptSuggestion] fork failed: session_id=%s error=%s", session_id, exc)
             _record(epoch, "prompt_suggestion_generation", session_id, request_id, suggestion_id, outcome="failed",
@@ -476,13 +543,15 @@ class PromptSuggestionForkRail(AgentRail):
         # An error here would fail the answer the call just gave; a call without a session or
         # model client has nothing to fork.
         llm = getattr(ctx.agent, "_llm", None)
-        if ctx.session is None or llm is None:
+        if ctx.session is None or llm is None or ctx.extra.get(CALL_KIND_KEY) == PROMPT_SUGGESTION_CALL:
+            # The suggestion's own calls are no main call of a turn.
             return
         planning = self._load_state is not None and self._load_state(ctx.session).plan_mode.mode == "plan"
         forks.saw_main_call(ctx.session.get_session_id(), _MainCall(
             llm=llm, model=ctx.agent.config.model_name, messages=tuple(ctx.inputs.messages),
             tools=ctx.inputs.tools, answer=ctx.inputs.response, max_iterations=ctx.agent.config.max_iterations,
             parameters=_main_call_parameters(ctx, llm), planning=planning,
+            agent=ctx.agent, session=ctx.session,
         ))
 
 

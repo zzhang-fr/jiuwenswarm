@@ -12,8 +12,8 @@ const FRAME_KEY = /^[A-Za-z0-9_.:-]{1,200}$/;
 const PLUGIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 const MAX_URL = 4096;
 const MAX_PATH = 4096;
-// Code editors whose address opens a file at a line, in order of preference. A file is never handed to openPath,
-// which could run it; only a folder is, which opens in the file manager.
+// Code editors whose address opens a file at a line, or a folder, in order of preference. A file is never handed to
+// openPath, which could run it.
 const EDITORS = ['cursor', 'vscode', 'zed'];
 const MAX_COMMAND = 8192;
 const MAX_COMMANDS_PER_FRAME = 4;
@@ -297,12 +297,10 @@ function createApplicationDesktop({
         shell.showItemInFolder(found.real);
         return { opened: 'folder' };
       }
-      if (found.stat.isDirectory()) {
-        const failure = await shell.openPath(found.real);
-        if (failure) throw new Error('FOLDER_NOT_OPENED');
-        return { opened: 'folder' };
-      }
-      if (!found.stat.isFile()) throw new Error('NOT_A_FILE');
+      // A folder opens in the editor as a file does, without a line.
+      const folder = found.stat.isDirectory();
+      if (!folder && !found.stat.isFile()) throw new Error('NOT_A_FILE');
+      if (folder && params.line !== null) throw new Error('NOT_A_FILE');
       const editor = EDITORS.find(scheme => app.getApplicationNameForProtocol(`${scheme}://`) !== '');
       if (!editor) throw new Error('NO_CODE_EDITOR');
       await shell.openExternal(editorUrl(editor, found.real, params.line));

@@ -18,7 +18,6 @@ function memoryTrust() {
 
 function fixture({
   answer = 1, checked = false, editors = ['vscode'], pick = null, linkTrust = memoryTrust(), messageBox = null,
-  openPathFails = false,
 } = {}) {
   const spawned = [];
   const spawn = (...args) => { spawned.push(args); return childProcess.spawn(...args); };
@@ -35,7 +34,7 @@ function fixture({
     shell: {
       openExternal: async url => { opened.push(url); },
       showItemInFolder: file => { revealed.push(file); },
-      openPath: async target => { folders.push(target); return openPathFails ? 'no handler' : ''; },
+      openPath: async target => { folders.push(target); return ''; },
     },
     app: { getApplicationNameForProtocol: protocol => (editors.includes(protocol.replace('://', '')) ? 'Editor' : '') },
     dialog: {
@@ -217,19 +216,21 @@ test('a file of the session folder opens in the code editor at its line, or show
   assert.deepEqual(revealed, [path.join(folder, 'src', 'calc.py')]);
 });
 
-test('a folder of the session opens in the file manager, and a file never goes to openPath', async () => {
+test('a folder of the session opens in the code editor as a file does, and nothing goes to openPath', async () => {
   const { folder } = sessionFolder();
-  const { call, opened, folders } = fixture({ editors: [] });
+  const { call, opened, revealed, folders } = fixture({ editors: ['zed', 'vscode'] });
   await call('attach', 'f1', 'example-plugin', FILES);
-  assert.deepEqual(await call('request', 'f1', file(folder, 'src')), { opened: 'folder' });
-  assert.deepEqual(await call('request', 'f1', file(folder, '.')), { opened: 'folder' });
-  assert.deepEqual(folders, [path.join(folder, 'src'), folder]);
-  await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py')), /NO_CODE_EDITOR/);
-  assert.deepEqual(folders, [path.join(folder, 'src'), folder]);
-  assert.equal(opened.length, 0);
-  const failing = fixture({ openPathFails: true });
-  await failing.call('attach', 'f1', 'example-plugin', FILES);
-  await assert.rejects(failing.call('request', 'f1', file(folder, 'src')), /FOLDER_NOT_OPENED/);
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src')), { opened: 'vscode' });
+  assert.deepEqual(await call('request', 'f1', file(folder, '.')), { opened: 'vscode' });
+  assert.deepEqual(opened, [`vscode://file${path.join(folder, 'src')}`, `vscode://file${folder}`]);
+  await assert.rejects(call('request', 'f1', file(folder, 'src', 3)), /NOT_A_FILE/);
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src', null, true)), { opened: 'folder' });
+  assert.deepEqual(revealed, [path.join(folder, 'src')]);
+  assert.equal(folders.length, 0);
+  const none = fixture({ editors: [] });
+  await none.call('attach', 'f1', 'example-plugin', FILES);
+  await assert.rejects(none.call('request', 'f1', file(folder, 'src')), /NO_CODE_EDITOR/);
+  assert.equal(none.folders.length, 0);
 });
 
 test('a file outside the folder, no editor or an undeclared grant is refused', async () => {

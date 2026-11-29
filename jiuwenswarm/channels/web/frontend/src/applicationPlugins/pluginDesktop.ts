@@ -66,7 +66,7 @@ const ACTIONS: Record<string, ActionRule> = {
     personal: false,
   },
   // Opens a file of a session's folder in the person's code editor at a line, or shows it in the file manager; a
-  // folder opens in the file manager. The session is the one the host shows the frame for, never one the plugin
+  // folder opens in the editor too. The session is the one the host shows the frame for, never one the plugin
   // picks: a request that names another session, or comes from a frame shown for no session, is refused. The folder
   // is the session's own, read from Swarm's session record (`sessionFolderOf`), never one the plugin names.
   openFile: {

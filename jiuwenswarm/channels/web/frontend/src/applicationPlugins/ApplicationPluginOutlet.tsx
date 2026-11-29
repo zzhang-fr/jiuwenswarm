@@ -152,6 +152,9 @@ function usePluginDesktop(frame: RefObject<HTMLIFrameElement | null>, contributi
       target: () => element.contentWindow,
       post: (message) => element.contentWindow?.postMessage(message, '*'),
       activated: () => navigator.userActivation?.isActive === true,
+      // The outlet draws a plugin page as a section of its own, shown for no session, so it binds no session and
+      // the relay refuses `openFile` (SESSION_NOT_BOUND). A host view that shows a frame for a session passes it
+      // as `session`.
       sessionFolder: async (sessionId) => {
         const meta = await webRequest<{ project_dir?: unknown }>('session.get_metadata', { session_id: sessionId });
         return typeof meta?.project_dir === 'string' && meta.project_dir.trim() ? meta.project_dir.trim() : null;

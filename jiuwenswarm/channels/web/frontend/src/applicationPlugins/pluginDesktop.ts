@@ -56,7 +56,9 @@ const ACTIONS: Record<string, ActionRule> = {
     personal: false,
   },
   // Opens a file of a session's folder in the person's code editor at a line, or shows it in the file manager. The
-  // folder is the session's own (`project_dir` of Swarm's session record), never one the plugin names.
+  // session is the one the host shows the frame for, never one the plugin picks: a request that names another
+  // session, or comes from a frame shown for no session, is refused. The folder is the session's own (`project_dir`
+  // of Swarm's session record), never one the plugin names.
   openFile: {
     granted: grants => grants.sessionFiles === true,
     params: p => keysOf(p) === 'line,path,reveal,sessionId'
@@ -65,6 +67,8 @@ const ACTIONS: Record<string, ActionRule> = {
       && (p.line === null || (Number.isSafeInteger(p.line) && (p.line as number) > 0)) && typeof p.reveal === 'boolean',
     personal: true,
     async prepare(p, frame) {
+      const bound = frame.session ? frame.session() : null;
+      if (!bound || bound !== p.sessionId) throw new Error('SESSION_NOT_BOUND');
       const folder = frame.sessionFolder ? await frame.sessionFolder(p.sessionId as string) : null;
       if (!folder) throw new Error('NO_SESSION_FOLDER');
       return { folder, path: p.path, line: p.line, reveal: p.reveal };
@@ -92,6 +96,11 @@ export interface PluginDesktopFrame {
   post: (message: unknown) => void;
   /** Whether the person's input is active now (navigator.userActivation.isActive). */
   activated: () => boolean;
+  /**
+   * The session the host shows this frame for; null or absent when the frame is shown for no session. `openFile`
+   * takes only this session.
+   */
+  session?: () => string | null;
   /** The folder of a session, from Swarm's own session record; null when it has none. */
   sessionFolder?: (sessionId: string) => Promise<string | null>;
 }

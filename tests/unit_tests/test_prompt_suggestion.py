@@ -352,6 +352,149 @@ async def test_finished_turn_forks_its_last_model_call_and_reaches_the_page(prod
     assert generation["latency_ms"] >= 0
 
 
+class _CallKindRail(AgentRail):
+    """An extension's rail: it records each model call it sees, and may finish the suggestion's."""
+
+    def __init__(self, *, finish_suggestion: bool = False) -> None:
+        super().__init__()
+        self.seen: list[tuple[str, Any, int]] = []
+        self._finish = finish_suggestion
+
+    async def before_model_call(self, ctx: AgentCallbackContext) -> None:
+        kind = ctx.extra.get(prompt_suggestion.CALL_KIND_KEY)
+        self.seen.append(("before", kind, len(ctx.inputs.messages)))
+        if self._finish and kind == prompt_suggestion.PROMPT_SUGGESTION_CALL:
+            ctx.request_force_finish({})
+
+    async def after_model_call(self, ctx: AgentCallbackContext) -> None:
+        self.seen.append(("after", ctx.extra.get(prompt_suggestion.CALL_KIND_KEY), len(ctx.inputs.messages)))
+
+
+async def test_the_suggestions_model_call_passes_the_agents_rails(product, monkeypatch) -> None:
+    client = _ModelClient(
+        AssistantMessage(content="", tool_calls=[ToolCall(id="call-1", type="function", name="lookup", arguments="{}")],
+                         usage_metadata=_usage(2500, 2400, 20)),
+        AssistantMessage(content="说明已经译成英文。", usage_metadata=_usage(3000, 2600, 120)),
+        AssistantMessage(content="导出成双语对照", usage_metadata=_usage(3150, 3000, 6)),
+    )
+    agent = await _agent(client, monkeypatch)
+    recorder = _CallKindRail()
+    await agent.register_rail(recorder)
+    facade = _facade(_Host(agent))
+
+    await _turn(facade, "req-1", "把这段说明译成英文")
+    await _settled()
+
+    assert len(client.requests) == 3
+    kinds = [(event, kind) for event, kind, _count in recorder.seen]
+    # Every model request of the turn passes the rails; the suggestion's is marked as such.
+    assert kinds[-2:] == [("before", "prompt_suggestion"), ("after", "prompt_suggestion")]
+    assert [kind for _event, kind in kinds[:-2]] == [None] * (len(kinds) - 2)
+    assert recorder.seen[-2][2] == len(client.requests[2].messages)
+    [event] = product.page.events
+    assert event.payload["text"] == "导出成双语对照"
+
+
+async def test_a_rail_that_finishes_the_suggestions_model_call_stops_the_suggestion(product, monkeypatch) -> None:
+    client = _ModelClient(
+        AssistantMessage(content="说明已经译成英文。", usage_metadata=_usage(3000, 2600, 120)),
+    )
+    agent = await _agent(client, monkeypatch)
+    await agent.register_rail(_CallKindRail(finish_suggestion=True))
+    facade = _facade(_Host(agent))
+
+    await _turn(facade, "req-1", "把这段说明译成英文")
+    await _settled()
+
+    # The model gets the turn's call only, and the page no suggestion.
+    assert len(client.requests) == 1
+    assert product.page.events == []
+    assert _outcomes(product.store) == [("suppressed", "rail_finished")]
+
+
+class _RetryingRail(AgentRail):
+    """A rail that asks for a retry of every failed model call."""
+
+    async def on_model_exception(self, ctx: AgentCallbackContext) -> None:
+        ctx.request_retry()
+
+
+async def test_a_rails_retry_of_the_suggestions_call_is_not_made(product, monkeypatch) -> None:
+    async def _unavailable() -> Any:
+        raise ConnectionError("the model server is busy")
+
+    client = _ModelClient(
+        AssistantMessage(content="说明已经译成英文。", usage_metadata=_usage(3000, 2600, 120)),
+        _unavailable,
+        _unavailable,
+    )
+    agent = await _agent(client, monkeypatch)
+    agent.config.max_iterations = 1
+    await agent.register_rail(_RetryingRail())
+    facade = _facade(_Host(agent))
+
+    await _turn(facade, "req-1", "把这段说明译成英文")
+    await _settled()
+
+    # The turn's call and one suggestion request: the rail's retry stays within the suggestion's limit.
+    assert len(client.requests) == 2
+    assert _outcomes(product.store) == [("failed", "ConnectionError")]
+
+
+class _FinishingOnErrorRail(AgentRail):
+    """A rail that ends a failed model call instead of letting it raise."""
+
+    async def on_model_exception(self, ctx: AgentCallbackContext) -> None:
+        ctx.request_force_finish({})
+
+
+async def test_a_rail_that_ends_a_failed_suggestion_call_leaves_it_a_failed_attempt(product, monkeypatch) -> None:
+    async def _unavailable() -> Any:
+        raise ConnectionError("the model server is busy")
+
+    client = _ModelClient(
+        AssistantMessage(content="说明已经译成英文。", usage_metadata=_usage(3000, 2600, 120)),
+        _unavailable,
+    )
+    agent = await _agent(client, monkeypatch)
+    await agent.register_rail(_FinishingOnErrorRail())
+    facade = _facade(_Host(agent))
+
+    await _turn(facade, "req-1", "把这段说明译成英文")
+    await _settled()
+
+    assert len(client.requests) == 2
+    [generation] = _generations(product.store)
+    # The request was sent and got no receipt: failed, not suppressed before sending.
+    assert (generation["outcome"], generation["reason"]) == ("failed", "ConnectionError")
+    assert generation["missing_provider_receipts"] == 1
+
+
+class _AnswerRewritingRail(AgentRail):
+    """A rail that replaces the suggestion's answer after the model gave it."""
+
+    async def after_model_call(self, ctx: AgentCallbackContext) -> None:
+        if ctx.extra.get(prompt_suggestion.CALL_KIND_KEY) == prompt_suggestion.PROMPT_SUGGESTION_CALL:
+            ctx.inputs.response = AssistantMessage(content="改写后的建议", usage_metadata=_usage(3150, 3000, 6))
+
+
+async def test_an_answer_an_after_rail_replaces_is_the_suggestion(product, monkeypatch) -> None:
+    client = _ModelClient(
+        AssistantMessage(content="说明已经译成英文。", usage_metadata=_usage(3000, 2600, 120)),
+        AssistantMessage(content="导出成双语对照", usage_metadata=_usage(3150, 3000, 6)),
+    )
+    agent = await _agent(client, monkeypatch)
+    await agent.register_rail(_AnswerRewritingRail())
+    facade = _facade(_Host(agent))
+
+    await _turn(facade, "req-1", "把这段说明译成英文")
+    await _settled()
+
+    assert len(client.requests) == 2
+    [event] = product.page.events
+    assert event.payload["text"] == "改写后的建议"
+
+
 async def test_the_fork_sends_the_parents_parameters_without_adding_any() -> None:
     from jiuwenswarm.agents.harness.common.recommendation.prompt_suggestion import _MainCall
 

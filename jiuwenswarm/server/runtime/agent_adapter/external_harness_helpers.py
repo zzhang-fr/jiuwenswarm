@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1739,7 +1739,12 @@ async def _with_input_boundaries(
                 if not pending.cancelled():
                     # Retrieve a failure the loop has not read, so that asyncio
                     # does not log it as never retrieved.
-                    pending.exception()
+                    failure = pending.exception()
+                    if failure is not None:
+                        logger.debug(
+                            "External Harness output read failed after its stream closed: %s",
+                            _visible_error(failure, type(failure).__name__),
+                        )
                 continue
             pending.cancel()
             try:
@@ -1813,6 +1818,26 @@ def _hold_undelivered_inputs(
     held.setdefault(request_id, []).extend(undelivered)
 
 
+def _drop_unclaimed_inputs(adapter: Any) -> None:
+    """Forget the steers earlier streams held that no facade took; a new stream starts.
+
+    The facade's pipeline takes a closed stream's steers as the stream closes.
+    A stream read without that pipeline, such as the new-message fallback of a
+    declined steer, leaves them unclaimed; they are logged here and dropped so
+    that they do not pile up on the session's adapter.
+    """
+    held = getattr(adapter, "_external_harness_undelivered_inputs", None)
+    if not isinstance(held, dict) or not held:
+        return
+    for request_id, inputs in held.items():
+        logger.warning(
+            "External Harness steers of request %s were not written to history: %s",
+            request_id,
+            [boundary.get("input_request_id") for boundary in inputs],
+        )
+    held.clear()
+
+
 def take_undelivered_input_boundaries(adapter: Any, request_id: str) -> list[dict[str, Any]]:
     """Return and forget the steers that the closed stream of ``request_id`` accepted but did not show.
 
@@ -1830,11 +1855,36 @@ async def _close_steer_intake(
     adapter: Any,
     boundaries: asyncio.Queue[dict[str, Any]],
     merged: AsyncIterator[tuple[str, Any]],
-) -> list[dict[str, Any]]:
-    """Stop the turn taking steers; return the steered inputs it has not shown."""
+) -> None:
+    """Stop the turn taking steers; the steered inputs it has not shown stay in ``boundaries``."""
     await _stop_steer_intake(adapter, boundaries)
-    await merged.aclose()
-    return [boundaries.get_nowait() for _ in range(boundaries.qsize())]
+    await _close_output_reader(merged)
+
+
+async def _close_output_reader(merged: AsyncIterator[tuple[str, Any]]) -> None:
+    """Close the reader of the provider's output; a failure to close is logged.
+
+    The close runs while the stream ends or fails. A failure there must not
+    replace the stream's own outcome: its chat.error, or the steers it holds
+    for the facade.
+    """
+    try:
+        await merged.aclose()
+    except Exception as exc:  # noqa: BLE001 - the stream's own outcome goes on
+        logger.warning(
+            "External Harness output reader did not close cleanly: %s",
+            _visible_error(exc, type(exc).__name__),
+        )
+
+
+def _unshown_steers(boundaries: asyncio.Queue[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Take the unshown steers one at a time.
+
+    Each stays in ``boundaries`` until it is about to be shown, so a consumer
+    that leaves in between leaves the rest for ``_hold_undelivered_inputs``.
+    """
+    while not boundaries.empty():
+        yield boundaries.get_nowait()
 
 
 _STEER_IMAGES_LEAD = (
@@ -1949,8 +1999,9 @@ def _steer_boundary(
         # An image-only steer has no text of its own; the prompt is not the person's words.
         content = str(params.get("content") or params.get("query") or "")
     else:
-        # The provider's text, as a steer of Swarm's own agent records it.
-        content = str(query or params.get("content") or params.get("query") or "")
+        # The provider's text, as a steer of Swarm's own agent records it; a text
+        # steer without it is refused as empty before it is sent.
+        content = str(query)
     boundary: dict[str, Any] = {
         "input_request_id": request.request_id,
         "content": content,
@@ -2546,6 +2597,7 @@ async def process_external_harness_stream(
     # Input steered into this turn (steer_external_harness) and not yet answered.
     boundaries: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     pending_input_ids: list[str] = []
+    _drop_unclaimed_inputs(adapter)
     adapter._external_harness_boundaries = boundaries  # pylint: disable=protected-access
 
     def output_phase() -> AgentResponseChunk:
@@ -2589,7 +2641,8 @@ async def process_external_harness_stream(
             if chunk.type in (TURN_LIFECYCLE, INTERACTION):
                 # The provider took these steers as the turn ended or asked;
                 # they are shown, not answered by this turn's output.
-                for boundary in await _close_steer_intake(adapter, boundaries, merged):
+                await _close_steer_intake(adapter, boundaries, merged)
+                for boundary in _unshown_steers(boundaries):
                     yield input_received(boundary)
             if chunk.type == TURN_LIFECYCLE:
                 payload = chunk.payload if isinstance(chunk.payload, dict) else {}
@@ -2662,7 +2715,8 @@ async def process_external_harness_stream(
             if is_interaction:
                 return
         # The output ended without the turn's end; show the steers the provider took.
-        for boundary in await _close_steer_intake(adapter, boundaries, merged):
+        await _close_steer_intake(adapter, boundaries, merged)
+        for boundary in _unshown_steers(boundaries):
             yield input_received(boundary)
     except (asyncio.CancelledError, GeneratorExit):
         unfinished_kind = "aborted"
@@ -2674,7 +2728,8 @@ async def process_external_harness_stream(
             _visible_error(exc, "stream failed"),
         )
         # The provider took these steers before the stream failed.
-        for boundary in await _close_steer_intake(adapter, boundaries, merged):
+        await _close_steer_intake(adapter, boundaries, merged)
+        for boundary in _unshown_steers(boundaries):
             yield input_received(boundary)
         yield _response_chunk(
             request,
@@ -2688,12 +2743,14 @@ async def process_external_harness_stream(
     finally:
         # A consumer that closes the stream early still waits for a steer that is
         # sending, and stops the reader of the provider's output with the stream.
-        await _stop_steer_intake(adapter, boundaries)
-        await merged.aclose()
-        _hold_undelivered_inputs(adapter, request.request_id, boundaries)
-        # A turn that is suspended on an interaction stays open for its answer.
-        if rails is not None and rails.turn_is_open(rail_session) and not _has_pending_interrupt(io):
-            await asyncio.shield(_end_rail_turn(rails, rail_session, "", unfinished_kind))
+        try:
+            await _stop_steer_intake(adapter, boundaries)
+            await _close_output_reader(merged)
+        finally:
+            _hold_undelivered_inputs(adapter, request.request_id, boundaries)
+            # A turn that is suspended on an interaction stays open for its answer.
+            if rails is not None and rails.turn_is_open(rail_session) and not _has_pending_interrupt(io):
+                await asyncio.shield(_end_rail_turn(rails, rail_session, "", unfinished_kind))
 
     yield _response_chunk(
         request,

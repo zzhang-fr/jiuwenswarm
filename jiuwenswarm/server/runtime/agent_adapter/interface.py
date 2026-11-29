@@ -5390,16 +5390,30 @@ class JiuWenSwarm:
             )
 
             undelivered.extend(take_undelivered_input_boundaries(adapter, rid))
-            for payload in undelivered:
+
+            async def _write_all() -> None:
+                for payload in undelivered:
+                    try:
+                        await _write_input_boundary_record(payload)
+                    except Exception:
+                        logger.warning(
+                            "[JiuWenSwarm] supplemental input not written to history: request_id=%s input=%s",
+                            rid,
+                            payload.get("input_request_id"),
+                            exc_info=True,
+                        )
+
+            # The whole ordered batch is one drained operation: a cancellation that
+            # arrives during it waits for every input to be written, and is raised after.
+            batch = asyncio.ensure_future(_write_all())
+            cancelled: asyncio.CancelledError | None = None
+            while not batch.done():
                 try:
-                    await _write_input_boundary_record(payload)
-                except Exception:
-                    logger.warning(
-                        "[JiuWenSwarm] supplemental input not written to history: request_id=%s input=%s",
-                        rid,
-                        payload.get("input_request_id"),
-                        exc_info=True,
-                    )
+                    await asyncio.wait({batch})
+                except asyncio.CancelledError as exc:
+                    cancelled = exc
+            if cancelled is not None:
+                raise cancelled
 
         async def run_stream_task():
             nonlocal producer_cancellation

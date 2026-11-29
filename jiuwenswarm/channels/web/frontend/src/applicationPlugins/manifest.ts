@@ -32,7 +32,7 @@ export function normalizeApplicationPluginManifest(value: unknown): ApplicationP
   if (manifest.api_version !== 1 || !Array.isArray(manifest.plugins)) return [];
   return manifest.plugins.filter(isContribution)
     .map(plugin => {
-      const { desktop_pages: pages, external_links: links, ...rest } = plugin;
+      const { desktop_pages: pages, external_links: links, session_files: sessionFiles, ...rest } = plugin;
       const strings = (value: unknown) => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []);
       const origins = strings(pages);
       const linkOrigins = strings(links);
@@ -41,6 +41,7 @@ export function normalizeApplicationPluginManifest(value: unknown): ApplicationP
         ...(rest.entry_url ? { entry_url: publicEntryUrl(rest.entry_url) } : {}),
         ...(origins.length ? { desktop_pages: origins } : {}),
         ...(linkOrigins.length ? { external_links: linkOrigins } : {}),
+        ...(sessionFiles === true ? { session_files: true } : {}),
       };
     })
     .sort((left, right) => left.position - right.position);

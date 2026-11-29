@@ -5,7 +5,9 @@ const os = require('node:os');
 const path = require('node:path');
 const desktop = require('../../jiuwenswarm/channels/desktop/electron/application_desktop.cjs');
 
-const { createApplicationDesktop, externalUrl, linkPatterns } = desktop;
+const {
+  createApplicationDesktop, editorUrl, externalUrl, insideFolder, linkPatterns,
+} = desktop;
 
 /** A link trust in memory, shaped as the desktop's file-backed one. */
 function memoryTrust() {
@@ -13,14 +15,16 @@ function memoryTrust() {
   return { kept, has: (plugin, origin) => kept.has(`${plugin} ${origin}`), add: (plugin, origin) => kept.add(`${plugin} ${origin}`) };
 }
 
-function fixture({ answer = 1, checked = false, linkTrust = memoryTrust(), messageBox = null } = {}) {
+function fixture({ answer = 1, checked = false, editors = ['vscode'], linkTrust = memoryTrust(), messageBox = null } = {}) {
   const handlers = new Map();
   const opened = [];
   const asked = [];
+  const revealed = [];
   const owner = { isDestroyed: () => false, webContents: { mainFrame: {} } };
   const controller = createApplicationDesktop({
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler), removeHandler: channel => handlers.delete(channel) },
-    shell: { openExternal: async url => { opened.push(url); } },
+    shell: { openExternal: async url => { opened.push(url); }, showItemInFolder: file => { revealed.push(file); } },
+    app: { getApplicationNameForProtocol: protocol => (editors.includes(protocol.replace('://', '')) ? 'Editor' : '') },
     dialog: {
       showMessageBox: async (_window, options) => {
         asked.push(options);
@@ -32,7 +36,7 @@ function fixture({ answer = 1, checked = false, linkTrust = memoryTrust(), messa
   });
   const trusted = { sender: owner.webContents, senderFrame: owner.webContents.mainFrame };
   const call = (name, ...args) => handlers.get(`desktop:plugin:${name}`)(trusted, ...args);
-  return { handlers, call, owner, opened, asked, controller, linkTrust };
+  return { handlers, call, owner, opened, asked, revealed, controller, linkTrust };
 }
 
 const LINKS = { externalLinks: ['https://sign-in.example.com'] };
@@ -157,6 +161,60 @@ test('an undeclared action, a malformed address or an unknown frame is refused',
   assert.equal(opened.length, 0);
   assert.equal(await call('detach', 'f2'), true);
   await assert.rejects(call('request', 'f2', open('https://sign-in.example.com/')), /FRAME_NOT_ATTACHED/);
+});
+
+function sessionFolder() {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'plugin-files-')));
+  const folder = path.join(base, 'project');
+  fs.mkdirSync(path.join(folder, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(folder, 'src', 'calc.py'), 'print(1)\n');
+  fs.writeFileSync(path.join(base, 'notes.txt'), 'outside\n');
+  fs.symlinkSync(path.join(base, 'notes.txt'), path.join(folder, 'link.txt'));
+  return { base, folder };
+}
+
+const FILES = { sessionFiles: true };
+const file = (folder, p, line = null, reveal = false) => ({ action: 'openFile', params: { folder, path: p, line, reveal } });
+
+test('an editor address opens a file at a line', () => {
+  assert.equal(editorUrl('vscode', '/home/me/p/calc.py', 12, false), 'vscode://file/home/me/p/calc.py:12');
+  assert.equal(editorUrl('zed', '/home/me/a b.py', null, false), 'zed://file/home/me/a%20b.py');
+});
+
+test('only a path inside the folder, links resolved, is found', async () => {
+  const { base, folder } = sessionFolder();
+  assert.equal((await insideFolder(folder, 'src/calc.py')).real, path.join(folder, 'src', 'calc.py'));
+  assert.ok(await insideFolder(folder, path.join(folder, 'src', 'calc.py')), 'an absolute path inside');
+  assert.equal(await insideFolder(folder, '../notes.txt'), null);
+  assert.equal(await insideFolder(folder, path.join(base, 'notes.txt')), null);
+  assert.equal(await insideFolder(folder, 'link.txt'), null, 'a link that leads out');
+  assert.equal(await insideFolder(folder, 'old.py'), null, 'a missing file');
+  assert.equal(await insideFolder('relative/folder', 'src/calc.py'), null);
+});
+
+test('a file of the session folder opens in the code editor at its line, or shows in the file manager', async () => {
+  const { folder } = sessionFolder();
+  const { call, opened, revealed } = fixture({ editors: ['zed', 'vscode'] });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', 3)), { opened: 'vscode' });
+  assert.deepEqual(opened, [`vscode://file${path.join(folder, 'src', 'calc.py')}:3`]);
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', null, true)), { opened: 'folder' });
+  assert.deepEqual(revealed, [path.join(folder, 'src', 'calc.py')]);
+});
+
+test('a file outside the folder, a folder, no editor or an undeclared grant is refused', async () => {
+  const { folder } = sessionFolder();
+  const { call, opened } = fixture({ editors: [] });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  await assert.rejects(call('request', 'f1', file(folder, '../notes.txt')), /FILE_NOT_IN_SESSION_FOLDER/);
+  await assert.rejects(call('request', 'f1', file(folder, 'src')), /NOT_A_FILE/);
+  await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py')), /NO_CODE_EDITOR/);
+  await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py', 0)), /SCHEMA_ERROR/);
+  await assert.rejects(call('request', 'f1', { action: 'openFile', params: { folder, path: 'src/calc.py', line: 1 } }), /SCHEMA_ERROR/);
+  await call('attach', 'f2', 'example-plugin', LINKS);
+  await assert.rejects(call('request', 'f2', file(folder, 'src/calc.py')), /ACTION_NOT_DECLARED/);
+  assert.throws(() => call('attach', 'f3', 'example-plugin', { sessionFiles: 'yes' }), /grant/);
+  assert.equal(opened.length, 0);
 });
 
 test('dispose removes the channels', () => {

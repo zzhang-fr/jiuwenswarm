@@ -166,6 +166,7 @@ web front end):
 | Action | Params | Manifest grant | What the host does |
 | --- | --- | --- | --- |
 | `openExternal` | `{url}` | `external_links`: `https://host[:port]` origins | hands an `https` address to the system browser once the person agrees in the desktop's dialog, which names the exact address and the plugin. For a declared origin the dialog offers "Don't ask again for <origin> from this plugin", kept per plugin and origin in `application-plugin-links.json` of the app's data folder; an undeclared origin is asked every time. Answers `{opened}`; a frame that went away while the person answered gets `FRAME_NOT_ATTACHED`, and nothing is recorded or opened |
+| `openFile` | `{sessionId, path, line, reveal}` | `session_files: true` | opens a file of the session's folder (`project_dir` of Swarm's session record, which the renderer reads) in the person's code editor at the line (Cursor, VS Code or Zed, through its address), or shows it in the file manager; a path that leads outside the folder, links resolved, is refused |
 
 The renderer that drew the frame accepts a message only from that frame, only
 for a granted action, and calls `application_desktop.cjs` through

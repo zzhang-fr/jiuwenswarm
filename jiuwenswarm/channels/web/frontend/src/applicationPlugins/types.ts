@@ -20,6 +20,8 @@ export interface ApplicationPluginContribution {
   desktop_pages?: string[];
   /** Https origins whose addresses the plugin hands to the system browser without asking (`https://host[:port]`). */
   external_links?: string[];
+  /** Whether the plugin may open a file of a session's folder in the person's code editor, in the desktop app. */
+  session_files?: boolean;
   position: number;
 }
 

@@ -3288,7 +3288,7 @@ async function createMainWindow() {
     onViewAdded: () => downloadBubble?.raise(),
   });
   applicationDesktop = createApplicationDesktop({
-    ipcMain, shell, dialog, getMainWindow: () => mainWindow,
+    ipcMain, shell, dialog, app, getMainWindow: () => mainWindow,
     linkTrust: createLinkTrust(path.join(app.getPath('userData'), 'application-plugin-links.json')),
   });
   mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {

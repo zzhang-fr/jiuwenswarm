@@ -11,6 +11,7 @@ const LINKS = { externalLinks: ['https://sign-in.example.com'] };
 test('only the actions the manifest grants are offered', () => {
   assert.deepEqual(grantedActions({}), []);
   assert.deepEqual(grantedActions(LINKS), ['openExternal']);
+  assert.deepEqual(grantedActions({ ...LINKS, sessionFiles: true }), ['openExternal', 'openFile']);
 });
 
 test('parses openExternal field by field and refuses anything else', () => {
@@ -24,7 +25,7 @@ test('parses openExternal field by field and refuses anything else', () => {
   assert.equal(parsePluginDesktopRequest({ ...request(6, 'openExternal', { url: 'https://a/' }), extra: 1 }), null);
 });
 
-function harness({ activated = true } = {}) {
+function harness({ activated = true, grants = LINKS, folders = {} } = {}) {
   const calls = [];
   const posted = [];
   const target = {};
@@ -36,7 +37,8 @@ function harness({ activated = true } = {}) {
   };
   const relay = createPluginDesktopRelay(api, {
     target: () => target, post: message => posted.push(message), activated: () => active,
-  }, 'example-plugin', LINKS, 'plugin:page:k1');
+    sessionFolder: async id => folders[id] ?? null,
+  }, 'example-plugin', grants, 'plugin:page:k1');
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
   return { relay, calls, posted, target, settle, setActive: value => { active = value; } };
 }
@@ -70,4 +72,20 @@ test('refuses a request from another source, or malformed', async () => {
   await settle();
   assert.equal(posted.at(-1).error.code, 'SCHEMA_ERROR');
   assert.equal(calls.filter(call => call[0] === 'request').length, 0);
+});
+
+test('openFile names the session, and the relay hands the desktop app the session folder from Swarm', async () => {
+  const actions = grantedActions({ sessionFiles: true });
+  assert.ok(parsePluginDesktopRequest(request(1, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 4, reveal: false }), actions));
+  assert.equal(parsePluginDesktopRequest(request(2, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 0, reveal: false }), actions), null);
+  assert.equal(parsePluginDesktopRequest(request(3, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 1, reveal: false, folder: '/' }), actions), null);
+  assert.equal(parsePluginDesktopRequest(request(4, 'openFile', { sessionId: 's 1', path: 'calc.py', line: null, reveal: true }), actions), null);
+  const { relay, calls, posted, target, settle } = harness({ grants: { sessionFiles: true }, folders: { 's-1': '/work/project' } });
+  relay.onMessage({ source: target, data: request(5, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 4, reveal: false }) });
+  await settle(); await settle();
+  assert.deepEqual(calls.find(call => call[0] === 'request')[2],
+    { action: 'openFile', params: { folder: '/work/project', path: 'calc.py', line: 4, reveal: false } });
+  relay.onMessage({ source: target, data: request(6, 'openFile', { sessionId: 's-2', path: 'calc.py', line: null, reveal: false }) });
+  await settle(); await settle();
+  assert.equal(posted.at(-1).error.code, 'NO_SESSION_FOLDER');
 });

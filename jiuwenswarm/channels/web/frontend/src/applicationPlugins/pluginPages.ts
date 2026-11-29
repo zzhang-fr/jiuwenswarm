@@ -75,9 +75,23 @@ export function frameRectToWindow(rect: PluginPageRect, frame: PluginPageRect): 
   return { x: left, y: top, width: right - left, height: bottom - top };
 }
 
+/** The overlap of two rectangles; null when they do not overlap. */
+export function intersectRects(a: PluginPageRect, b: PluginPageRect): PluginPageRect | null {
+  const left = Math.max(a.x, b.x);
+  const top = Math.max(a.y, b.y);
+  const right = Math.min(a.x + a.width, b.x + b.width);
+  const bottom = Math.min(a.y + a.height, b.y + b.height);
+  return right > left && bottom > top ? { x: left, y: top, width: right - left, height: bottom - top } : null;
+}
+
 export interface PluginPagesFrame {
   /** The frame's content box in the window's coordinates (CSS pixels). */
   box: () => PluginPageRect;
+  /**
+   * The part of the frame the person sees, in the window's coordinates: the frame box clipped by the viewport and
+   * by every ancestor that clips its content; null when the frame is out of view. The whole box when absent.
+   */
+  visible?: () => PluginPageRect | null;
   /** The window inside the frame: the only source accepted and the only target posted to. */
   target: () => MessageEventSource | null;
   post: (message: unknown) => void;
@@ -85,12 +99,16 @@ export interface PluginPagesFrame {
 
 /**
  * Relays one plugin frame's requests to the desktop app for as long as the frame is drawn. `frameChanged` places
- * every page again after the frame moved or changed size; `dispose` closes the frame's pages.
+ * every page again after the frame moved, scrolled, changed size or left or came back into view; a page is drawn
+ * only over the part of the frame the person sees, and with no size while the frame is out of view. `dispose`
+ * closes the frame's pages.
  */
 export function createPluginPagesRelay(
   api: PluginPagesNativeApi, frame: PluginPagesFrame, pluginId: string, origins: string[], frameKey: string,
 ) {
   const placed = new Map<string, PluginPageRect>();
+  // The window rectangle last sent for each page, so that a scroll that moves nothing sends nothing.
+  const sent = new Map<string, string>();
   let disposed = false;
   let attached = api.attach(frameKey, pluginId, origins);
   let documents = 0;
@@ -100,21 +118,34 @@ export function createPluginPagesRelay(
   });
   const offEvent = api.onEvent(({ frameKey: key, event }) => {
     if (key !== frameKey || disposed) return;
-    if (event.type === 'closed') placed.delete(event.pageId);
+    if (event.type === 'closed') { placed.delete(event.pageId); sent.delete(event.pageId); }
     frame.post({ protocol: PLUGIN_PAGES_PROTOCOL, version: PLUGIN_PAGES_VERSION, ...event });
   });
   const send = (action: PluginPageAction, params: Record<string, unknown>) =>
     attached.then(() => api.request(frameKey, { action, params }));
+  /** A page's rectangle in the window: inside the frame and inside what the person sees of it; empty out of view. */
+  const windowRect = (rect: PluginPageRect): PluginPageRect => {
+    const box = frame.box();
+    const inFrame = frameRectToWindow(rect, box);
+    const seen = frame.visible ? frame.visible() : box;
+    const shown = seen ? intersectRects(inFrame, seen) : null;
+    return shown ?? { x: inFrame.x, y: inFrame.y, width: 0, height: 0 };
+  };
+  const place = (pageId: string, rect: PluginPageRect) => {
+    const target = windowRect(rect);
+    sent.set(pageId, JSON.stringify(target));
+    return send('place', { pageId, rect: target });
+  };
 
   async function handle(request: PluginPageRequest) {
     const { pageId } = request.params as { pageId: string };
     if (request.action === 'place') {
       const { x, y, width, height } = request.params as unknown as PluginPageRect;
       placed.set(pageId, { x, y, width, height });
-      return send('place', { pageId, rect: frameRectToWindow({ x, y, width, height }, frame.box()) });
+      return place(pageId, { x, y, width, height });
     }
     const value = await send(request.action, request.params);
-    if (request.action === 'close') placed.delete(pageId);
+    if (request.action === 'close') { placed.delete(pageId); sent.delete(pageId); }
     return value;
   }
 
@@ -129,6 +160,7 @@ export function createPluginPagesRelay(
         documents += 1;
         if (documents > 1) {
           placed.clear();
+          sent.clear();
           attached = attached.catch(() => false).then(() => api.attach(frameKey, pluginId, origins));
         }
         void attached.then(() => {
@@ -148,8 +180,10 @@ export function createPluginPagesRelay(
     },
     frameChanged() {
       if (disposed) return;
-      const box = frame.box();
-      for (const [pageId, rect] of placed) void send('place', { pageId, rect: frameRectToWindow(rect, box) }).catch(() => {});
+      for (const [pageId, rect] of placed) {
+        if (sent.get(pageId) === JSON.stringify(windowRect(rect))) continue;
+        void place(pageId, rect).catch(() => {});
+      }
     },
     dispose() {
       if (disposed) return;

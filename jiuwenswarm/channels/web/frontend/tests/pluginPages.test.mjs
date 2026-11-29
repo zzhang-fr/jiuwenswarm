@@ -5,6 +5,7 @@ import {
   PLUGIN_PAGES_PROTOCOL, createPluginPagesRelay, frameRectToWindow, parsePluginPageRequest,
 } from '../node_modules/.cache/plugin-pages/pluginPages.mjs';
 import { normalizeApplicationPluginManifest } from '../node_modules/.cache/plugin-pages/manifest.mjs';
+import * as pluginPages from '../node_modules/.cache/plugin-pages/pluginPages.mjs';
 
 const request = (id, action, params) => ({ protocol: PLUGIN_PAGES_PROTOCOL, version: 1, type: 'request', id, action, params });
 
@@ -46,11 +47,15 @@ function harness() {
     onEvent: callback => { listener = callback; return () => { listener = null; }; },
   };
   let box = { x: 72, y: 10, width: 1000, height: 800 };
+  let seen;
   const relay = createPluginPagesRelay(api, {
-    box: () => box, target: () => source, post: message => posted.push(message),
+    box: () => box, visible: () => (seen === undefined ? box : seen), target: () => source, post: message => posted.push(message),
   }, 'example-plugin', ['http://127.0.0.1'], 'example-plugin:page:k1');
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
-  return { relay, posted, calls, source, emit: payload => listener?.(payload), setBox: next => { box = next; }, settle };
+  return {
+    relay, posted, calls, source, emit: payload => listener?.(payload), setBox: next => { box = next; },
+    setVisible: next => { seen = next; }, settle,
+  };
 }
 
 test('relays requests only from its frame, with rectangles in window coordinates', async () => {
@@ -112,4 +117,41 @@ test('the manifest keeps a plugin frame\'s declared page origins', () => {
     desktop_pages: ['http://127.0.0.1', 3],
   }] });
   assert.deepEqual(plugin.desktop_pages, ['http://127.0.0.1']);
+});
+
+test('follows a frame that moves without resizing, and sends nothing when nothing moved', async () => {
+  const { relay, calls, source, setBox, settle } = harness();
+  relay.onMessage({ source, data: request(1, 'place', { pageId: 'a', x: 0, y: 0, width: 100, height: 100 }) });
+  await settle(); await settle();
+  const before = calls.length;
+  relay.frameChanged();
+  await settle(); await settle();
+  assert.equal(calls.length, before, 'a scroll that moves nothing sends nothing');
+  setBox({ x: 72, y: -40, width: 1000, height: 800 });
+  relay.frameChanged();
+  await settle(); await settle();
+  assert.deepEqual(calls.at(-1)[2].params.rect, { x: 72, y: -40, width: 100, height: 100 });
+});
+
+test('draws a page only over the part of the frame in view, hides it out of view and places it again on return', async () => {
+  const { relay, calls, source, setVisible, settle } = harness();
+  setVisible({ x: 72, y: 60, width: 1000, height: 750 });
+  relay.onMessage({ source, data: request(1, 'place', { pageId: 'a', x: 0, y: 0, width: 100, height: 100 }) });
+  await settle(); await settle();
+  assert.deepEqual(calls.at(-1)[2].params.rect, { x: 72, y: 60, width: 100, height: 50 });
+  setVisible(null);
+  relay.frameChanged();
+  await settle(); await settle();
+  assert.deepEqual(calls.at(-1)[2].params.rect, { x: 72, y: 10, width: 0, height: 0 });
+  setVisible(undefined);
+  relay.frameChanged();
+  await settle(); await settle();
+  assert.deepEqual(calls.at(-1)[2].params.rect, { x: 72, y: 10, width: 100, height: 100 });
+});
+
+test('intersects rectangles', () => {
+  const { intersectRects } = pluginPages;
+  assert.equal(typeof intersectRects, 'function');
+  assert.deepEqual(intersectRects({ x: 0, y: 0, width: 10, height: 10 }, { x: 5, y: 5, width: 10, height: 10 }), { x: 5, y: 5, width: 5, height: 5 });
+  assert.equal(intersectRects({ x: 0, y: 0, width: 10, height: 10 }, { x: 10, y: 0, width: 5, height: 5 }), null);
 });

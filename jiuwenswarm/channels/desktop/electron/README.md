@@ -136,7 +136,9 @@ of the web front end):
 
 The renderer that drew the frame accepts a message only from that frame, maps a
 `place` rectangle from the frame's coordinates into the window's and clips it to
-the frame, and calls `application_pages.cjs` through `jiuwenDesktop.pages`. The
+the part of the frame in view. It places the pages again when the frame moves,
+scrolls with an ancestor, changes size, or leaves or comes back into view; out of
+view a page has no size. It calls `application_pages.cjs` through `jiuwenDesktop.pages`. The
 main process accepts those calls only from the main window's main frame. Each
 page is a sandboxed `WebContentsView` in the plugin's own persistent partition
 `persist:jiuwenswarm-plugin-<id>`, apart from the browser panels' profile, with

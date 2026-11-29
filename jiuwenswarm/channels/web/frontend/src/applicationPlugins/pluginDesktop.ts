@@ -106,10 +106,13 @@ const ACTIONS: Record<string, ActionRule> = {
 
 /**
  * The folder a session's files are in, from its `session.get_metadata` record: the session's own worktree of its
- * project (`worktree_dir`) when it works in one, else the project (`project_dir`); null when it has neither.
+ * project (`worktree_dir`) when it works in one, else the project (`project_dir`); null when it has neither. A
+ * session whose worktree Swarm reports invalid (`worktree_invalid`) has its files in neither place, so it throws
+ * `WORKTREE_INVALID` instead of falling back to the project.
  */
 export function sessionFolderOf(metadata: unknown): string | null {
   if (!isRecord(metadata)) return null;
+  if (metadata.worktree_invalid === true) throw new Error('WORKTREE_INVALID');
   for (const key of ['worktree_dir', 'project_dir']) {
     const value = metadata[key];
     if (typeof value === 'string' && value.trim()) return value.trim();

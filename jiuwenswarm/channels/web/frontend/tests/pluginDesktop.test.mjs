@@ -140,3 +140,25 @@ test('a session that works in a worktree of its project has its files in the wor
   assert.equal(sessionFolderOf({}), null);
   assert.equal(sessionFolderOf(null), null);
 });
+
+test('a session whose worktree Swarm reports invalid is refused, without falling back to the project', async () => {
+  assert.throws(() => sessionFolderOf({ project_dir: '/work/project', worktree_invalid: true, worktree_error: 'x' }), /WORKTREE_INVALID/);
+  assert.equal(sessionFolderOf({ project_dir: '/work/project', worktree_invalid: false }), '/work/project');
+  const calls = [];
+  const posted = [];
+  const target = {};
+  const api = {
+    attach: async () => true,
+    request: async (key, value) => { calls.push(value); return { opened: 'vscode' }; },
+    detach: async () => true,
+  };
+  const relay = createPluginDesktopRelay(api, {
+    target: () => target, post: message => posted.push(message), activated: () => true, session: () => 's-1',
+    sessionFolder: async () => sessionFolderOf({ project_dir: '/work/project', worktree_invalid: true }),
+  }, 'example-plugin', { sessionFiles: true }, 'plugin:page:k1');
+  relay.onMessage({ source: target, data: request(9, 'openFile', { sessionId: 's-1', path: 'calc.py', line: null, reveal: false }) });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(posted.at(-1).error.code, 'WORKTREE_INVALID');
+  assert.equal(calls.length, 0);
+});

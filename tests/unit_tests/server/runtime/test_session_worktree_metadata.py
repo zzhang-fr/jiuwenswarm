@@ -106,12 +106,32 @@ def test_a_session_without_a_worktree_names_none_and_creates_no_folder(
 
 
 @needs_git
-def test_a_worktree_of_another_repository_is_not_named(tmp_path, sessions, isolated_git):
+def test_a_worktree_of_another_repository_is_reported_invalid(tmp_path, sessions, isolated_git):
     project = _repository(tmp_path / "repo")
     other = _repository(tmp_path / "other")
     _worktree(other, sessions / "s3")
+    payload = {"session_id": "s3", "project_dir": str(project)}
 
-    assert session_worktree.session_worktree_dir("s3", {"project_dir": str(project)}) is None
+    session_worktree.add_session_worktree("s3", payload)
+
+    assert payload["worktree_invalid"] is True
+    assert "another repository" in payload["worktree_error"]
+    assert "worktree_dir" not in payload
+
+
+@needs_git
+def test_a_worktree_whose_git_directory_cannot_be_read_is_reported_invalid(
+    tmp_path, sessions, isolated_git
+):
+    project = _repository(tmp_path / "repo")
+    (sessions / "s6").mkdir(parents=True)
+    (sessions / "s6" / ".git").write_text("not a pointer\n", encoding="utf-8")
+    payload = {"session_id": "s6", "project_dir": str(project)}
+
+    session_worktree.add_session_worktree("s6", payload)
+
+    assert payload["worktree_invalid"] is True
+    assert "worktree_dir" not in payload
 
 
 @needs_git
@@ -121,17 +141,22 @@ async def test_both_metadata_handlers_report_the_worktree(
 ):
     project = _repository(tmp_path / "repo")
     folder = _worktree(project, sessions / "s4")
+    other = _repository(tmp_path / "other")
+    _worktree(other, sessions / "s7")
     records = {
         "s4": {"session_id": "s4", "project_dir": str(project)},
         "s5": {"session_id": "s5", "project_dir": str(project)},
+        "s7": {"session_id": "s7", "project_dir": str(project)},
     }
-    lookup = lambda session_id, **_kwargs: dict(records[session_id])  # noqa: E731
+    def lookup(session_id, **_kwargs):
+        return dict(records[session_id])
+
     monkeypatch.setattr(session_repository, "get_session_metadata", lookup)
     monkeypatch.setattr(session_adapter, "get_session_metadata", lookup)
     monkeypatch.setattr(session_repository, "_guard_session_request", lambda _request: None)
     adapter = object.__new__(session_adapter.SessionAdapter)
 
-    for sid, expected in (("s4", str(folder)), ("s5", None)):
+    for sid, expected, invalid in (("s4", str(folder), None), ("s5", None, None), ("s7", None, True)):
         request = AgentRequest(
             request_id=f"req-{sid}", channel_id="web",
             req_method=ReqMethod.SESSION_GET_METADATA, params={"session_id": sid},
@@ -143,3 +168,4 @@ async def test_both_metadata_handlers_report_the_worktree(
             assert response.ok
             assert response.payload["project_dir"] == str(project)
             assert response.payload.get("worktree_dir") == expected
+            assert response.payload.get("worktree_invalid") is invalid

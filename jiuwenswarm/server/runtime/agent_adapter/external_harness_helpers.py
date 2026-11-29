@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from openjiuwen.harness_protocol import (
     HarnessInput,
     HarnessState,
     HarnessStateError,
+    HostCapability,
     ResumePolicy,
     UnsupportedHarnessCapabilityError,
     json_value_to_builtin,
@@ -67,6 +69,27 @@ _FORK_SESSION_KEYS = {
     "claudecode": "session_id",
     "codex": "thread_id",
 }
+
+_BYPASS_PERMISSION_MODE = "bypassPermissions"
+# The permission modes the Claude Code CLI takes; every mode but the bypass asks.
+CLAUDE_PERMISSION_MODES = (
+    "default",
+    "acceptEdits",
+    "plan",
+    "bypassPermissions",
+    "dontAsk",
+    "auto",
+)
+# The approval policies the Codex CLI takes as a session's permission mode; every policy but "never" asks, and the
+# person reviews what it asks.
+CODEX_PERMISSION_MODES = (
+    "untrusted",
+    "on-request",
+    "never",
+)
+_PERMISSION_MODES = {"claudecode": CLAUDE_PERMISSION_MODES, "codex": CODEX_PERMISSION_MODES}
+# The mode of each CLI in which a session asks nothing: a session starts in it unless a mode is given.
+_UNASKED_MODES = {"claudecode": _BYPASS_PERMISSION_MODE, "codex": "never"}
 _CLI_AGENT_LABELS = {
     "claude": "Claude",
     "codex": "Codex",
@@ -108,6 +131,23 @@ _ERROR_TEXT: dict[str, tuple[str, str]] = {
     "task_running": (
         "任务正在进行中，请先取消后再发送新消息",
         "A task is still running; cancel it before sending a new message",
+    ),
+    "rail_hooks_unavailable": (
+        "该三方专家的模型端点配置会覆盖 CLI settings，无法为已启用的 Rail 扩展安装工具调用钩子",
+        "This external expert's model endpoint settings replace the CLI settings, "
+        "so the tool-call hooks of the enabled rail extensions cannot be installed",
+    ),
+    "turn_refused": (
+        "本轮已被 Rail 扩展拒绝",
+        "The turn was refused by a rail extension",
+    ),
+    "invalid_permission_mode": (
+        "permission_mode 无效: {mode!r}；可选值: {modes}",
+        "permission_mode is invalid: {mode!r}; expected one of: {modes}",
+    ),
+    "permission_mode_unsupported": (
+        "该三方专家不支持切换 permission_mode",
+        "This external expert does not take a permission_mode",
     ),
     "startup_failed": (
         "External Harness 启动失败",
@@ -767,9 +807,32 @@ async def start_external_harness(
     language: str,
     cwd: str | Path,
     env: Mapping[str, str],
+    permission_mode: str | None = None,
 ) -> HarnessIOAdapter:
-    """Create and start one session-owned External Harness adapter."""
+    """Create and start one session-owned External Harness adapter.
+
+    ``permission_mode`` is the session's own mode; without one the mode of
+    the expert's manifest applies. A Claude Code session in any mode but
+    ``bypassPermissions`` asks before a tool runs, and so does a Codex session
+    in any approval policy but ``never``.
+    """
     config = _merge_host_external_cli_config(provider_name, _runtime_config(runtime))
+    if permission_mode is not None and provider_name in _PERMISSION_MODES:
+        config["permission_mode"] = permission_mode
+    asks = _session_asks(provider_name, config)
+    mode = str(config.get("permission_mode") or _UNASKED_MODES.get(provider_name, ""))
+    rails = _external_harness_rails(provider_name)
+    if rails is not None:
+        config = await _install_rail_hooks(
+            rails,
+            config,
+            session_id=session_id,
+            provider_name=provider_name,
+            agent_template_name=agent_template_name,
+        )
+    if provider_name == "codex":
+        # The Codex provider takes no permission mode; the session's policy is set on its client after start.
+        config.pop("permission_mode", None)
     try:
         harness = create_harness(
             manifest=package_path,
@@ -804,9 +867,233 @@ async def start_external_harness(
         ),
         checkpoint=checkpoint,
     )
-    io = HarnessIOAdapter(harness, emit_turn_lifecycle=True)
+    if rails is not None and rails.has_tools() and provider_name == "claudecode":
+        # The tools the rail extensions registered, beside the manifest's MCP servers.
+        context = dataclasses.replace(
+            context,
+            mcp_servers=(*context.mcp_servers, rails.mcp_server(session_id)),
+            host_capabilities=context.host_capabilities | {HostCapability.MCP_SERVERS},
+        )
+    if asks:
+        io = HarnessIOAdapter(harness, emit_turn_lifecycle=True, auto_approve_tools=False)
+        if rails is not None:
+            from jiuwenswarm.server.runtime.agent_adapter.external_harness_rails import (
+                RailApprovalHandler,
+            )
+
+            context = dataclasses.replace(
+                context,
+                interactions=RailApprovalHandler(rails, session_id, io),
+            )
+    else:
+        io = HarnessIOAdapter(harness, emit_turn_lifecycle=True)
     await io.start(context)
+    if asks:
+        await _apply_permission_mode(io, mode, provider_name)
     return io
+
+
+def _session_asks(provider_name: str, config: Mapping[str, Any]) -> bool:
+    """Whether the session asks the person before a tool runs."""
+    unasked = _UNASKED_MODES.get(provider_name)
+    if unasked is None:
+        return False
+    return str(config.get("permission_mode") or unasked) != unasked
+
+
+def _claude_sdk_client(io: Any) -> Any:
+    """Return the SDK client of a Claude Code harness, or None.
+
+    The provider starts the CLI in the mode ``default`` whenever the host can
+    be asked, whatever mode is configured, and has no call that changes the
+    mode of a running session. Until it has, the mode is set on the provider's
+    own SDK client, which is reached through these two private attributes and
+    nowhere else.
+    """
+    harness = getattr(io, "_harness", None)
+    return getattr(harness, "_client", None)
+
+
+def _codex_app_client(io: Any) -> Any:
+    """Return the App Server client of a Codex harness, or None.
+
+    The provider starts every thread with an approval policy of its own and
+    has no call that sets one for a session. Until it has, the session's
+    policy is carried by each ``turn/start`` the provider's App Server client
+    sends, which is reached through these two private attributes and nowhere
+    else. App Server keeps a turn's policy for the turns after it.
+    """
+    harness = getattr(io, "_harness", None)
+    codex = getattr(harness, "_client", None)
+    return getattr(codex, "_client", None)
+
+
+def _codex_turn_params(params: Any, mode: str) -> Any:
+    """Return ``turn/start`` params that carry the approval policy ``mode``, reviewed by the person."""
+    from openai_codex.generated.v2_all import (
+        ApprovalsReviewer,
+        AskForApproval,
+        AskForApprovalValue,
+    )
+
+    update = {
+        "approval_policy": AskForApproval(root=AskForApprovalValue(mode)),
+        "approvals_reviewer": ApprovalsReviewer.user,
+    }
+    if isinstance(params, dict):
+        return {**params, "approvalPolicy": mode, "approvalsReviewer": ApprovalsReviewer.user.value}
+    return params.model_copy(update=update)
+
+
+def _apply_codex_approval_policy(io: Any, mode: str) -> bool:
+    """Make the Codex session's next turns run under ``mode``; return whether the client took it."""
+    client = _codex_app_client(io)
+    turn_start = getattr(client, "turn_start", None)
+    if not callable(turn_start):
+        logger.warning("External Harness approval policy %s could not be set: no App Server client", mode)
+        return False
+    held = getattr(turn_start, "session_approval_policy", None)
+    if isinstance(held, dict):
+        held["mode"] = mode
+        return True
+    policy = {"mode": mode}
+
+    async def _turn_start(thread_id: str, input_items: Any, params: Any = None) -> Any:
+        if params is not None:
+            params = _codex_turn_params(params, policy["mode"])
+        return await turn_start(thread_id, input_items, params)
+
+    _turn_start.session_approval_policy = policy  # type: ignore[attr-defined]
+    client.turn_start = _turn_start
+    return True
+
+
+async def _apply_permission_mode(io: Any, mode: str, provider_name: str = "claudecode") -> bool:
+    """Set the CLI's permission mode; return whether the CLI took it."""
+    if provider_name == "codex":
+        return _apply_codex_approval_policy(io, mode)
+    client = _claude_sdk_client(io)
+    setter = getattr(client, "set_permission_mode", None)
+    if not callable(setter):
+        logger.warning("External Harness permission mode %s could not be set: no SDK client", mode)
+        return False
+    await setter(mode)
+    return True
+
+
+def _requested_permission_mode(request: AgentRequest, provider_name: str) -> str | None:
+    """Return the permission mode a chat.send asks for, validated."""
+    params = request.params if isinstance(request.params, dict) else {}
+    mode = params.get("permission_mode")
+    if mode is None or mode == "":
+        return None
+    modes = _PERMISSION_MODES.get(provider_name)
+    if modes is None:
+        raise ValueError(_error_text("permission_mode_unsupported"))
+    if not isinstance(mode, str) or mode not in modes:
+        raise ValueError(
+            _error_text(
+                "invalid_permission_mode",
+                mode=mode,
+                modes=", ".join(modes),
+            )
+        )
+    return mode
+
+
+def _stored_permission_mode(session_id: str, provider_name: str = "claudecode") -> str | None:
+    """Return the permission mode kept with the session's binding, if any."""
+    stored = get_session_metadata(session_id, cache_bust=True).get("session_runtime_binding")
+    mode = stored.get("permission_mode") if isinstance(stored, dict) else None
+    return mode if isinstance(mode, str) and mode in _PERMISSION_MODES.get(provider_name, ()) else None
+
+
+def _store_permission_mode(session_id: str, mode: str) -> None:
+    """Keep the session's permission mode with its binding, for a later harness."""
+    with _BINDING_LOCK:
+        stored = get_session_metadata(session_id, cache_bust=True).get("session_runtime_binding")
+        if not isinstance(stored, dict) or stored.get("kind") != _EXTERNAL_HARNESS_KIND:
+            return
+        update_session_metadata(
+            session_id=session_id,
+            session_runtime_binding={**stored, "permission_mode": mode},
+            touch_last_message_at=False,
+            cache_bust=True,
+            sync_write=True,
+        )
+
+
+def _external_harness_rails(provider_name: str) -> Any:
+    """Return the enabled rail extensions serving this provider, or None."""
+    from jiuwenswarm.server.runtime.agent_adapter.external_harness_rails import (
+        external_harness_rails,
+    )
+
+    return external_harness_rails(provider_name)
+
+
+async def _install_rail_hooks(
+    rails: Any,
+    config: dict[str, Any],
+    *,
+    session_id: str,
+    provider_name: str,
+    agent_template_name: str,
+) -> dict[str, Any]:
+    """Give the CLI the hooks that raise the rail extensions' tool-call hooks."""
+    from jiuwenswarm.server.runtime.agent_adapter.external_harness_rails import (
+        settings_survive,
+        tool_hook_limits,
+    )
+
+    if provider_name == "claudecode" and not settings_survive(config):
+        # Without the hooks every tool call would run unseen by the rails.
+        raise ValueError(_error_text("rail_hooks_unavailable"))
+    cli_agent = _PROVIDER_TO_CLI_AGENT.get(provider_name, "")
+    hook_timeout_s, hook_answer_s = tool_hook_limits(_host_cli_agent_entry(cli_agent))
+    rails.bind_session(
+        session_id,
+        provider_name=provider_name,
+        agent_template_name=agent_template_name,
+        permission_mode=str(config.get("permission_mode") or _UNASKED_MODES.get(provider_name, "")) or None,
+        hook_timeout_s=hook_timeout_s,
+        hook_answer_s=hook_answer_s,
+    )
+    await rails.ensure_listening()
+    await rails.settle_tools()
+    if provider_name == "codex":
+        return rails.codex_config(session_id, config)
+    merged = dict(config)
+    try:
+        merged["settings"] = rails.settings(session_id, config.get("settings"))
+    except ValueError as exc:
+        rails.release_session(session_id)
+        raise ValueError(_error_text("invalid_runtime_config", detail=exc)) from exc
+    return merged
+
+
+def _turn_rails(adapter: Any, session_id: str) -> Any:
+    """Return the rails of a session whose CLI was given their hooks, or None."""
+    binding = getattr(adapter, "_external_harness_binding", None)
+    provider_name = binding.get("provider_name") if isinstance(binding, dict) else None
+    if not isinstance(provider_name, str):
+        return None
+    rails = _external_harness_rails(provider_name)
+    if rails is None or not rails.serves(session_id):
+        return None
+    return rails
+
+
+async def _end_rail_turn(rails: Any, session_id: str, reply: str, kind: str) -> None:
+    if rails is None:
+        return
+    try:
+        await rails.turn_end(session_id, reply, kind=kind)
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception(
+            "External Harness rail extensions failed at the end of the turn of session %s",
+            session_id,
+        )
 
 
 async def stop_external_harness(adapter: Any) -> None:
@@ -818,6 +1105,12 @@ async def stop_external_harness(adapter: Any) -> None:
     if session_id:
         await _persist_external_harness_checkpoint(adapter, io, session_id)
     await io.stop()
+    if session_id:
+        from jiuwenswarm.server.runtime.agent_adapter.external_harness_rails import (
+            close_external_harness_session,
+        )
+
+        await close_external_harness_session(session_id)
     adapter._external_harness = None  # pylint: disable=protected-access
 
 
@@ -1344,17 +1637,45 @@ async def _ensure_external_harness(
     request: AgentRequest,
 ) -> HarnessIOAdapter:
     existing = getattr(adapter, "_external_harness", None)
-    if existing is not None:
-        return existing
-
     binding = getattr(adapter, "_external_harness_binding", None)
     if not isinstance(binding, dict):
+        if existing is not None:
+            return existing
         raise ValueError(_error_text("binding_missing"))
     session_id = str(
         getattr(adapter, "_parent_session_id", None)
         or request.session_id
         or "default"
     )
+    provider_name = str(binding.get("provider_name") or "")
+    requested_mode = _requested_permission_mode(request, provider_name)
+    if existing is not None:
+        current_mode = getattr(adapter, "_external_harness_permission_mode", None)
+        if (
+            requested_mode is None
+            or requested_mode == current_mode
+            or existing.state is HarnessState.RUNNING
+        ):
+            # A running turn keeps its mode; the request is answered as before.
+            return existing
+        _store_permission_mode(session_id, requested_mode)
+        unasked = _UNASKED_MODES[provider_name]
+        was_asking = (current_mode or unasked) != unasked
+        now_asking = requested_mode != unasked
+        if was_asking and now_asking and await _apply_permission_mode(existing, requested_mode, provider_name):
+            adapter._external_harness_permission_mode = requested_mode  # pylint: disable=protected-access
+            rails = _external_harness_rails(provider_name)
+            if rails is not None:
+                rails.set_permission_mode(session_id, requested_mode)
+            return existing
+        # Whether the session asks is fixed when its harness starts: restart it
+        # in the new mode; the CLI session resumes from its checkpoint.
+        await stop_external_harness(adapter)
+    elif requested_mode is not None:
+        _store_permission_mode(session_id, requested_mode)
+    session_mode = requested_mode
+    if session_mode is None and provider_name in _PERMISSION_MODES:
+        session_mode = _stored_permission_mode(session_id, provider_name)
     language_resolver = getattr(adapter, "_resolve_runtime_language", None)
     if callable(language_resolver):
         language = language_resolver()
@@ -1377,8 +1698,10 @@ async def _ensure_external_harness(
         # Making a session worktree runs git, which must not block the event loop.
         cwd=await asyncio.to_thread(_external_workspace, adapter, session_id),
         env=dict(os.environ),
+        **({"permission_mode": session_mode} if session_mode is not None else {}),
     )
     adapter._external_harness = io  # pylint: disable=protected-access
+    adapter._external_harness_permission_mode = session_mode  # pylint: disable=protected-access
     return io
 
 
@@ -1483,11 +1806,28 @@ async def _parse_external_chunk(chunk: OutputSchema, *, has_streamed_answer: boo
         JiuWenSwarmDeepAdapter,
     )
 
-    return await run_stream_parser(
+    parsed = await run_stream_parser(
         JiuWenSwarmDeepAdapter.parse_stream_chunk,
         chunk,
         has_streamed_content=has_streamed_answer,
     )
+    approval = _tool_approval_value(chunk)
+    if approval is not None and isinstance(parsed, dict):
+        # The permission card names the call it asks about.
+        parsed["tool_name"] = str(approval.get("tool_name") or "")
+        parsed["tool_args"] = approval.get("arguments") or {}
+    return parsed
+
+
+def _tool_approval_value(chunk: OutputSchema) -> dict[str, Any] | None:
+    """Return the value of a tool approval interaction, or None."""
+    if chunk.type != INTERACTION:
+        return None
+    payload = chunk.payload
+    value = payload.get("value") if isinstance(payload, dict) else getattr(payload, "value", None)
+    if not isinstance(value, dict) or value.get("kind") != "tool_approval":
+        return None
+    return value
 
 
 async def process_external_harness_stream(
@@ -1543,9 +1883,29 @@ async def process_external_harness_stream(
         )
         return
 
+    rail_session = str(
+        getattr(adapter, "_parent_session_id", None)
+        or request.session_id
+        or "default"
+    )
+    rails = _turn_rails(adapter, rail_session)
+    if rails is not None and not resume:
+        refusal = await rails.turn_start(rail_session, query)
+        if refusal is not None:
+            yield _response_chunk(
+                request,
+                {
+                    "event_type": "chat.error",
+                    "error": _visible_error(refusal, _error_text("turn_refused")),
+                },
+                complete=True,
+            )
+            return
+
     try:
         receipt = await io.send(query)
     except Exception as exc:
+        await _end_rail_turn(rails, rail_session, "", "failed")
         logger.warning(
             "External Harness input was rejected for session %s: %s",
             request.session_id,
@@ -1562,6 +1922,7 @@ async def process_external_harness_stream(
         return
 
     if not resume and receipt is None:
+        await _end_rail_turn(rails, rail_session, "", "failed")
         yield _response_chunk(
             request,
             {
@@ -1574,6 +1935,8 @@ async def process_external_harness_stream(
 
     has_streamed_answer = False
     receipt_turn_id = None if receipt is None else receipt.turn_id
+    # How the turn ended when the stream closes with no terminal lifecycle event.
+    unfinished_kind = "failed"
     # Input steered into this turn (steer_external_harness) and not yet answered.
     boundaries: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     pending_input_ids: list[str] = []
@@ -1629,6 +1992,13 @@ async def process_external_harness_stream(
                     adapter,
                     io,
                     request.session_id,
+                )
+                reply = payload.get("final_output")
+                await _end_rail_turn(
+                    rails,
+                    rail_session,
+                    reply if isinstance(reply, str) else "",
+                    kind,
                 )
                 if kind == "finished":
                     final_output = payload.get("final_output")
@@ -1686,6 +2056,9 @@ async def process_external_harness_stream(
         # The output ended without the turn's end; show the steers the provider took.
         for boundary in await _close_steer_intake(adapter, boundaries, merged):
             yield input_received(boundary)
+    except (asyncio.CancelledError, GeneratorExit):
+        unfinished_kind = "aborted"
+        raise
     except Exception as exc:
         logger.warning(
             "External Harness output stream failed for session %s: %s",
@@ -1710,6 +2083,9 @@ async def process_external_harness_stream(
         await _stop_steer_intake(adapter, boundaries)
         await merged.aclose()
         _hold_undelivered_inputs(adapter, request.request_id, boundaries)
+        # A turn that is suspended on an interaction stays open for its answer.
+        if rails is not None and rails.turn_is_open(rail_session) and not _has_pending_interrupt(io):
+            await asyncio.shield(_end_rail_turn(rails, rail_session, "", unfinished_kind))
 
     yield _response_chunk(
         request,
@@ -1719,6 +2095,11 @@ async def process_external_harness_stream(
         },
         complete=True,
     )
+
+
+def _has_pending_interrupt(io: Any) -> bool:
+    probe = getattr(io, "has_pending_interrupt", None)
+    return bool(probe()) if callable(probe) else False
 
 
 def _interrupt_response(

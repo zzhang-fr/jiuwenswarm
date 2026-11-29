@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from openjiuwen.core.common.constants.constant import INTERACTION
@@ -130,6 +130,8 @@ async def test_a_session_in_an_asking_mode_asks_and_runs_the_cli_in_it(
     await _start(tmp_path, {"model": {"model": "haiku"}, "permission_mode": mode})
 
     assert captured["create"]["config"]["permission_mode"] == mode
+    # A Claude Code session also observes the CLI's report of its commands.
+    assert callable(captured["io_kwargs"].pop("event_observer"))
     assert captured["io_kwargs"] == {"emit_turn_lifecycle": True, "auto_approve_tools": False}
     captured["client"].set_permission_mode.assert_awaited_once_with(mode)
     assert captured["started"].interactions is None
@@ -145,6 +147,8 @@ async def test_the_default_mode_keeps_approving_without_asking(
     await _start(tmp_path, {"model": {"model": "haiku"}})
 
     assert captured["create"]["config"]["permission_mode"] == "bypassPermissions"
+    # A Claude Code session also observes the CLI's report of its commands.
+    assert callable(captured["io_kwargs"].pop("event_observer"))
     assert captured["io_kwargs"] == {"emit_turn_lifecycle": True}
     captured["client"].set_permission_mode.assert_not_awaited()
 
@@ -414,6 +418,244 @@ async def test_a_running_turn_keeps_its_mode(monkeypatch: pytest.MonkeyPatch, me
     assert await external_harness_helpers._ensure_external_harness(adapter, _request(permission_mode="plan")) is io
     client.set_permission_mode.assert_not_awaited()
     assert "permission_mode" not in metadata["session_runtime_binding"]
+
+
+# ---------------------------------------------------------------------------
+# The model of a session
+# ---------------------------------------------------------------------------
+
+
+def _running_cli(calls: list[Any], refuse: str = "") -> SimpleNamespace:
+    async def _set_mode(mode: str) -> None:
+        calls.append(("mode", mode))
+        if mode == refuse:
+            raise RuntimeError(f"Cannot set permission mode to {mode}: auto mode unavailable for this model")
+
+    async def _set_model(selection: Any) -> None:
+        calls.append(("model", selection.model))
+
+    return SimpleNamespace(
+        state=HarnessState.IDLE,
+        _harness=SimpleNamespace(_client=SimpleNamespace(set_permission_mode=_set_mode)),
+        harness=SimpleNamespace(set_model=_set_model),
+    )
+
+
+@pytest.mark.asyncio
+async def test_chat_send_sets_the_sessions_model_and_a_later_harness_starts_on_it(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    started: list[dict[str, Any]] = []
+
+    async def _start_harness(**kwargs: Any) -> Any:
+        started.append(kwargs)
+        return SimpleNamespace(state=HarnessState.IDLE)
+
+    monkeypatch.setattr(external_harness_helpers, "start_external_harness", _start_harness)
+
+    adapter = _adapter()
+    await external_harness_helpers._ensure_external_harness(adapter, _request(model="claude-haiku-4-5"))
+    assert started[0]["model"] == "claude-haiku-4-5"
+    assert metadata["session_runtime_binding"]["model"] == "claude-haiku-4-5"
+    assert adapter._external_harness_model == "claude-haiku-4-5"  # pylint: disable=protected-access
+
+    await external_harness_helpers._ensure_external_harness(_adapter(), _request())
+    assert started[1]["model"] == "claude-haiku-4-5"
+
+    await external_harness_helpers._ensure_external_harness(_adapter(), _request(model=""))
+    assert "model" not in started[2]
+    assert metadata["session_runtime_binding"]["model"] == ""
+
+
+@pytest.mark.asyncio
+async def test_a_model_change_is_set_on_the_running_cli_before_its_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    calls: list[Any] = []
+    io = _running_cli(calls)
+    monkeypatch.setattr(external_harness_helpers, "start_external_harness", AsyncMock())
+    adapter = _adapter(_external_harness_permission_mode="default", _external_harness_model="")
+    adapter._external_harness = io  # pylint: disable=protected-access
+
+    result = await external_harness_helpers._ensure_external_harness(
+        adapter,
+        _request(model="claude-haiku-4-5", permission_mode="auto"),
+    )
+
+    assert result is io
+    assert calls == [("model", "claude-haiku-4-5"), ("mode", "auto")]
+    external_harness_helpers.start_external_harness.assert_not_awaited()
+    assert metadata["session_runtime_binding"]["model"] == "claude-haiku-4-5"
+    assert adapter._external_harness_model == "claude-haiku-4-5"  # pylint: disable=protected-access
+
+    # The same model again changes nothing; another model is followed by the session's mode once more.
+    calls.clear()
+    await external_harness_helpers._ensure_external_harness(adapter, _request(model="claude-haiku-4-5"))
+    assert calls == []
+    adapter._external_harness_binding["runtime"] = {"config": {"model": {"model": "claude-haiku-5-5"}}}
+    await external_harness_helpers._ensure_external_harness(adapter, _request(model=""))
+    assert calls == [("model", "claude-haiku-5-5"), ("mode", "auto")]
+
+
+@pytest.mark.asyncio
+async def test_a_mode_the_cli_refuses_for_its_model_leaves_the_turn_to_run(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    calls: list[Any] = []
+    io = _running_cli(calls, refuse="auto")
+    monkeypatch.setattr(external_harness_helpers, "start_external_harness", AsyncMock())
+    adapter = _adapter(_external_harness_permission_mode="default", _external_harness_model="")
+    adapter._external_harness = io  # pylint: disable=protected-access
+
+    result = await external_harness_helpers._ensure_external_harness(
+        adapter,
+        _request(model="claude-haiku-4-5", permission_mode="auto"),
+    )
+
+    assert result is io
+    assert calls == [("model", "claude-haiku-4-5"), ("mode", "auto")]
+    external_harness_helpers.start_external_harness.assert_not_awaited()
+    assert metadata["session_runtime_binding"]["permission_mode"] == "auto"
+
+
+@pytest.mark.asyncio
+async def test_a_model_that_is_no_name_is_refused(metadata: dict[str, Any]) -> None:
+    del metadata
+    for model in (7, "claude haiku", "x" * 201):
+        with pytest.raises(ValueError, match="model"):
+            await external_harness_helpers._ensure_external_harness(_adapter(), _request(model=model))
+
+
+@pytest.mark.asyncio
+async def test_a_session_model_is_the_model_its_cli_starts_on(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    created: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "create_harness",
+        lambda **kwargs: created.append(kwargs) or SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "build_harness_context",
+        lambda **kwargs: SimpleNamespace(agent_name=kwargs["agent_name"]),
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "HarnessIOAdapter",
+        lambda received_harness, **kwargs: SimpleNamespace(start=AsyncMock()),
+    )
+
+    await external_harness_helpers.start_external_harness(
+        session_id="model-session",
+        agent_template_name="claude-expert",
+        provider_name="claudecode",
+        runtime={"config": {"model": {"model": "claude-haiku-5-5", "effort": "low"}}},
+        package_path=tmp_path / "claude-expert",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={},
+        model="claude-haiku-4-5",
+    )
+
+    assert created[0]["config"]["model"] == {"model": "claude-haiku-4-5", "effort": "low"}
+
+
+# ---------------------------------------------------------------------------
+# A session's mode set during its turn
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_mode_set_during_a_turn_reaches_the_running_cli_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    client = SimpleNamespace(set_permission_mode=AsyncMock())
+    io = SimpleNamespace(state=HarnessState.RUNNING, _harness=SimpleNamespace(_client=client))
+    rails = SimpleNamespace(set_permission_mode=MagicMock())
+    monkeypatch.setattr(external_harness_helpers, "_external_harness_rails", lambda provider_name: rails)
+    adapter = _adapter(_external_harness_permission_mode="plan")
+    adapter._external_harness = io  # pylint: disable=protected-access
+
+    status = await external_harness_helpers.set_external_harness_permission_mode(adapter, "session-1", "auto")
+
+    assert status == "applied"
+    client.set_permission_mode.assert_awaited_once_with("auto")
+    assert adapter._external_harness_permission_mode == "auto"  # pylint: disable=protected-access
+    assert metadata["session_runtime_binding"]["permission_mode"] == "auto"
+    rails.set_permission_mode.assert_called_once_with("session-1", "auto")
+
+
+@pytest.mark.asyncio
+async def test_a_mode_the_running_cli_refuses_is_reported_and_not_taken_as_its_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    client = SimpleNamespace(set_permission_mode=AsyncMock(side_effect=RuntimeError("auto needs another model")))
+    io = SimpleNamespace(state=HarnessState.RUNNING, _harness=SimpleNamespace(_client=client))
+    rails = SimpleNamespace(set_permission_mode=MagicMock())
+    monkeypatch.setattr(external_harness_helpers, "_external_harness_rails", lambda provider_name: rails)
+    adapter = _adapter(_external_harness_permission_mode="plan")
+    adapter._external_harness = io  # pylint: disable=protected-access
+
+    status = await external_harness_helpers.set_external_harness_permission_mode(adapter, "session-1", "auto")
+
+    assert status == "refused"
+    assert adapter._external_harness_permission_mode == "plan"  # pylint: disable=protected-access
+    rails.set_permission_mode.assert_not_called()
+    # The person's choice is kept for the session's later turns; asking again retries it.
+    assert metadata["session_runtime_binding"]["permission_mode"] == "auto"
+    client.set_permission_mode.side_effect = None
+    assert await external_harness_helpers.set_external_harness_permission_mode(adapter, "session-1", "auto") == "applied"
+    assert adapter._external_harness_permission_mode == "auto"  # pylint: disable=protected-access
+
+
+@pytest.mark.asyncio
+async def test_a_mode_set_with_no_running_cli_or_that_switches_the_asking_waits_for_the_next_message(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "load_persisted_external_harness_binding",
+        lambda session_id: {"provider_name": "claudecode"},
+    )
+    assert await external_harness_helpers.set_external_harness_permission_mode(None, "session-1", "auto") == "pending"
+    assert metadata["session_runtime_binding"]["permission_mode"] == "auto"
+
+    client = SimpleNamespace(set_permission_mode=AsyncMock())
+    adapter = _adapter(_external_harness_permission_mode="default")
+    adapter._external_harness = SimpleNamespace(  # pylint: disable=protected-access
+        state=HarnessState.IDLE,
+        _harness=SimpleNamespace(_client=client),
+    )
+    status = await external_harness_helpers.set_external_harness_permission_mode(
+        adapter, "session-1", "bypassPermissions",
+    )
+    assert status == "pending"
+    client.set_permission_mode.assert_not_awaited()
+    assert adapter._external_harness_permission_mode == "default"  # pylint: disable=protected-access
+    assert metadata["session_runtime_binding"]["permission_mode"] == "bypassPermissions"
+
+
+@pytest.mark.asyncio
+async def test_a_mode_set_for_no_external_session_or_of_no_cli_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    metadata: dict[str, Any],
+) -> None:
+    del metadata
+    monkeypatch.setattr(external_harness_helpers, "load_persisted_external_harness_binding", lambda session_id: None)
+    with pytest.raises(ValueError) as refused:
+        await external_harness_helpers.set_external_harness_permission_mode(None, "session-1", "auto")
+    assert str(refused.value) == external_harness_helpers._error_text("binding_missing")
+    with pytest.raises(ValueError, match="permission_mode"):
+        await external_harness_helpers.set_external_harness_permission_mode(_adapter(), "session-1", "yolo")
 
 
 @pytest.mark.asyncio

@@ -14613,6 +14613,18 @@ class JiuWenSwarmDeepAdapter:
         # 实例，不会再往下递归。
         return adapter.get_live_session_instance(session_id)
 
+    def get_external_harness_session_adapter(self, session_id: str | None) -> Any | None:
+        """Return the adapter that runs the External Harness session ``session_id``, or None.
+
+        It is this adapter when it is that session's own, else its cached
+        session-scoped child of that session; None when neither is bound to an
+        external expert.
+        """
+        adapter = self if self._is_session_scoped_adapter else self._get_cached_session_adapter(session_id)
+        if adapter is None or getattr(adapter, "_external_harness_binding", None) is None:
+            return None
+        return adapter
+
     async def release_subagent_runtime_for_session(
         self,
         session_id: str | None,

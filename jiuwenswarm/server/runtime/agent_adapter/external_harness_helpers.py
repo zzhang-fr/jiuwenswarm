@@ -1005,14 +1005,45 @@ def _rendered_envelope(rendered: str) -> dict[str, Any] | None:
     return None
 
 
-def _person_input_items(request: AgentRequest, rendered: Any) -> list[dict[str, Any]] | None:
+async def _uploaded_images(request: AgentRequest) -> list[dict[str, Any]]:
+    """The pictures a chat.send attached, checked as a steer's images are, off the event loop.
+
+    Each one must be an ordinary file directly in this session's uploads, no
+    link, a real PNG, JPEG, WebP or GIF image of at most 10 MiB whose type
+    matches its name (``resolve_steer_image_references``).
+
+    Raises:
+        ValueError: A picture is not such an upload.
+    """
+    params = request.params if isinstance(request.params, dict) else {}
+    files = params.get("files") if isinstance(params.get("files"), dict) else {}
+    references = []
+    for image in files.get("uploaded_images") or []:
+        path = image.get("path") if isinstance(image, dict) else None
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("an uploaded image has no path")
+        mime_type = str(image.get("mime_type") or "") or _IMAGE_MIME_TYPES.get(Path(path).suffix.lower(), "")
+        references.append({"type": "image", "path": path, "filename": Path(path).name, "mime_type": mime_type})
+    if not references:
+        return []
+    from jiuwenswarm.server.runtime.attachments import steer_images
+
+    return await asyncio.to_thread(
+        steer_images.resolve_steer_image_references, {"media_items": references}, request.session_id
+    )
+
+
+def _person_input_items(
+    request: AgentRequest, rendered: Any, images: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]] | None:
     """Return the person's message as sent, for the CLI, or None to send the rendered turn.
 
-    The pictures the person attached come first, then the words exactly as
-    typed, then Swarm's own fields of the message (the rendered envelope less
-    its ``content``) as a text of their own. Only a turn whose envelope holds
-    the words unchanged is given this way: a command Swarm rewrote, a client
-    event or a resumed interaction keeps its rendered form.
+    The pictures the person attached come first (``images``, already checked by
+    ``_uploaded_images``), then the words exactly as typed, then Swarm's own
+    fields of the message (the rendered envelope less its ``content``) as a
+    text of their own. Only a turn whose envelope holds the words unchanged is
+    given this way: a command Swarm rewrote, a client event or a resumed
+    interaction keeps its rendered form.
     """
     if not isinstance(rendered, str):
         return None
@@ -1023,15 +1054,9 @@ def _person_input_items(request: AgentRequest, rendered: Any) -> list[dict[str, 
     envelope = _rendered_envelope(rendered)
     if envelope is None or envelope.get("content") != words:
         return None
-    files = params.get("files") if isinstance(params.get("files"), dict) else {}
-    items: list[dict[str, Any]] = []
-    for image in files.get("uploaded_images") or []:
-        path = image.get("path") if isinstance(image, dict) else None
-        if not isinstance(path, str) or not os.path.isfile(path):
-            continue
-        mime_type = str(image.get("mime_type") or "") or _IMAGE_MIME_TYPES.get(Path(path).suffix.lower(), "")
-        if mime_type:
-            items.append({"type": "image", "path": path, "mime_type": mime_type})
+    items: list[dict[str, Any]] = [
+        {"type": "image", "path": image["path"], "mime_type": image["mime_type"]} for image in images or ()
+    ]
     context = {key: value for key, value in envelope.items() if key != "content"}
     items.append({"type": "text", "text": words})
     items.append({"type": "text", "text": json.dumps(context, ensure_ascii=False)})
@@ -1109,7 +1134,9 @@ def _person_inputs(io: Any, provider_name: str) -> dict[str, list[dict[str, Any]
         async def _submit(client: Any, *, message_id: str, text: Any) -> Any:
             items = held.pop(text, None) if isinstance(text, str) else None
             if items is not None:
-                text = _claude_content_blocks(items)
+                # The pictures are checked uploads of at most 10 MiB; reading them
+                # still blocks, so it runs off the event loop.
+                text = await asyncio.to_thread(_claude_content_blocks, items)
             return await submit(client, message_id=message_id, text=text)
 
         harness._submit = _submit  # pylint: disable=protected-access
@@ -1132,6 +1159,7 @@ def _offer_person_input(
     *,
     rails: Any = None,
     rail_session: str = "",
+    images: list[dict[str, Any]] | None = None,
 ) -> None:
     """Have the CLI receive the person's message as sent in place of the rendered ``query``.
 
@@ -1140,7 +1168,7 @@ def _offer_person_input(
     holds the pictures and the words alone; otherwise the fields follow the
     words as a text of their own.
     """
-    items = _person_input_items(request, query)
+    items = _person_input_items(request, query, images)
     if items is None:
         return
     held = _person_inputs(io, provider_name)
@@ -2078,9 +2106,20 @@ async def process_external_harness_stream(
             return
 
     if not resume:
-        _offer_person_input(
-            io, _binding_provider(adapter), request, query, rails=rails, rail_session=rail_session,
-        )
+        try:
+            images = await _uploaded_images(request)
+        except ValueError as exc:
+            # The turn goes as rendered: the CLI reads the files itself, under its own permissions.
+            logger.warning(
+                "External Harness pictures of session %s are not given as images: %s",
+                request.session_id,
+                _visible_error(exc, "invalid upload"),
+            )
+        else:
+            _offer_person_input(
+                io, _binding_provider(adapter), request, query,
+                rails=rails, rail_session=rail_session, images=images,
+            )
     try:
         receipt = await io.send(query)
     except Exception as exc:

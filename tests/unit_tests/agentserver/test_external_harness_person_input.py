@@ -35,15 +35,30 @@ def _request(words: str, **params: Any) -> AgentRequest:
 
 
 @pytest.fixture
-def picture(tmp_path: Path) -> str:
-    path = tmp_path / "circle.png"
+def sessions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from jiuwenswarm.server.runtime.attachments import steer_images
+
+    root = tmp_path / "sessions"
+    (root / "s1" / "uploads").mkdir(parents=True)
+    monkeypatch.setattr(steer_images, "get_agent_sessions_dir", lambda: root)
+    return root
+
+
+@pytest.fixture
+def picture(sessions: Path) -> str:
+    path = sessions / "s1" / "uploads" / "circle.png"
     path.write_bytes(PNG)
     return str(path)
 
 
-def test_the_message_is_its_pictures_then_its_words_then_swarms_fields(picture: str) -> None:
+async def _checked(request: AgentRequest) -> list[dict[str, Any]]:
+    return await helpers._uploaded_images(request)
+
+
+@pytest.mark.asyncio
+async def test_the_message_is_its_pictures_then_its_words_then_swarms_fields(picture: str) -> None:
     request = _request(WORDS, files={"uploaded_images": [{"path": picture, "mime_type": "image/png"}]})
-    items = helpers._person_input_items(request, _rendered(WORDS))
+    items = helpers._person_input_items(request, _rendered(WORDS), await _checked(request))
     assert items is not None
     assert items[0] == {"type": "image", "path": picture, "mime_type": "image/png"}
     assert items[1] == {"type": "text", "text": WORDS}
@@ -74,7 +89,7 @@ async def test_a_codex_turn_and_steer_carry_the_message_as_sent(picture: str) ->
     io = SimpleNamespace(_harness=SimpleNamespace(_client=SimpleNamespace(_client=client)))
     rendered = _rendered(WORDS)
     request = _request(WORDS, files={"uploaded_images": [{"path": picture}]})
-    helpers._offer_person_input(io, "codex", request, rendered)
+    helpers._offer_person_input(io, "codex", request, rendered, images=await _checked(request))
 
     await client.turn_start("t1", [{"type": "text", "text": rendered}], None)
     assert sent[0][1][:2] == [{"type": "localImage", "path": picture}, {"type": "text", "text": WORDS}]
@@ -98,8 +113,8 @@ async def test_a_claude_code_turn_carries_image_and_text_blocks(picture: str) ->
 
     io = SimpleNamespace(_harness=SimpleNamespace(_submit=submit))
     rendered = _rendered(WORDS)
-    helpers._offer_person_input(io, "claudecode", _request(WORDS, files={"uploaded_images": [{"path": picture}]}),
-                                rendered)
+    request = _request(WORDS, files={"uploaded_images": [{"path": picture}]})
+    helpers._offer_person_input(io, "claudecode", request, rendered, images=await _checked(request))
     await io._harness._submit(object(), message_id="m1", text=rendered)
     blocks = submitted[0]
     assert blocks[0]["type"] == "image"
@@ -124,8 +139,10 @@ async def test_with_rails_swarms_fields_reach_the_turn_as_added_context(picture:
     rendered = _rendered(WORDS)
     await rails.turn_start("s1", rendered)
     rails.add_turn_context("s1", "a rail's text")
-    helpers._offer_person_input(io, "claudecode", _request(WORDS, files={"uploaded_images": [{"path": picture}]}),
-                                rendered, rails=rails, rail_session="s1")
+    request = _request(WORDS, files={"uploaded_images": [{"path": picture}]})
+    helpers._offer_person_input(
+        io, "claudecode", request, rendered, rails=rails, rail_session="s1", images=await _checked(request),
+    )
     await io._harness._submit(object(), message_id="m1", text=rendered)
 
     assert [block["type"] for block in submitted[0]] == ["image", "text"]
@@ -136,3 +153,23 @@ async def test_with_rails_swarms_fields_reach_the_turn_as_added_context(picture:
     assert rail_text == "a rail's text"
     assert json.loads(fields)["source"] == "web" and "content" not in json.loads(fields)
     assert await rails.answer_hook("s1", {"hook_event_name": "UserPromptSubmit"}) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["outside the uploads", "a link", "not an image"])
+async def test_a_picture_that_is_no_checked_upload_is_refused(sessions: Path, tmp_path: Path, case: str) -> None:
+    uploads = sessions / "s1" / "uploads"
+    if case == "outside the uploads":
+        path = tmp_path / "elsewhere.png"
+        path.write_bytes(PNG)
+    elif case == "a link":
+        secret = tmp_path / "secret.png"
+        secret.write_bytes(PNG)
+        path = uploads / "linked.png"
+        path.symlink_to(secret)
+    else:
+        path = uploads / "notes.png"
+        path.write_bytes(b"not a picture")
+
+    with pytest.raises(ValueError):
+        await _checked(_request(WORDS, files={"uploaded_images": [{"path": str(path), "mime_type": "image/png"}]}))

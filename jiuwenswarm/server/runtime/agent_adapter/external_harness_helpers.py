@@ -1202,9 +1202,11 @@ async def start_external_harness(
 
     The CLI's environment names the session (``JIUWENSWARM_SESSION_ID``) and
     its expert (``JIUWENSWARM_AGENT_TEMPLATE``), over ``env`` and the
-    manifest's own ``env``. The CLI hands its environment to its stdio MCP
-    servers and hook commands and expands it in MCP headers, so a plugin's
-    tool server or hook can tell which session calls it.
+    manifest's own ``env``. Claude Code hands its environment to its stdio
+    MCP servers and hook commands, and expands it in MCP headers. Codex hands
+    a stdio MCP server only the variables of ``mcp_env_passthrough``, so both
+    names are added to it. A plugin's stdio tool server or hook can thus tell
+    which session calls it.
     """
     config = _merge_host_external_cli_config(provider_name, _runtime_config(runtime))
     if permission_mode is not None and provider_name in _PERMISSION_MODES:
@@ -1226,6 +1228,11 @@ async def start_external_harness(
     if provider_name == "codex":
         # The Codex provider takes no permission mode; the session's policy is set on its client after start.
         config.pop("permission_mode", None)
+        passthrough = config.get("mcp_env_passthrough")
+        if passthrough is None or isinstance(passthrough, (list, tuple)):
+            # Codex gives a stdio MCP server only these variables of its environment.
+            kept = list(passthrough or ())
+            config["mcp_env_passthrough"] = [*kept, *(name for name in (_SESSION_ID_ENV, _AGENT_TEMPLATE_ENV) if name not in kept)]
     try:
         harness = create_harness(
             manifest=package_path,

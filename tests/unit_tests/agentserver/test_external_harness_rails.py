@@ -562,6 +562,46 @@ async def test_the_clis_environment_names_its_session_and_expert(
 
 
 @pytest.mark.asyncio
+async def test_a_codex_clis_stdio_mcp_servers_get_the_session_and_expert(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    captured = _capture_start(monkeypatch)
+    monkeypatch.setattr(external_harness_helpers, "_external_harness_rails", lambda provider: None)
+
+    await external_harness_helpers.start_external_harness(
+        session_id="session-1",
+        agent_template_name="coder",
+        provider_name="codex",
+        runtime={"config": {"mcp_env_passthrough": ["PROJECT_TOKEN", "JIUWENSWARM_SESSION_ID"]}},
+        package_path=tmp_path / "coder",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={},
+    )
+
+    config = captured["create"]["config"]
+    # The manifest's own names stay, each name once.
+    assert config["mcp_env_passthrough"] == ["PROJECT_TOKEN", "JIUWENSWARM_SESSION_ID", "JIUWENSWARM_AGENT_TEMPLATE"]
+    assert captured["context"]["env"]["JIUWENSWARM_SESSION_ID"] == "session-1"
+    # The Codex provider hands a stdio MCP server those variables of the CLI's environment.
+    from openjiuwen.harness_protocol import McpServerConfig, McpTransport
+    from openjiuwen.harness_providers.codex.config import CodexHarnessConfig
+    from openjiuwen.harness_providers.codex.options import codex_mcp_config_overrides
+
+    harness_config = CodexHarnessConfig.from_mapping(config)
+    overrides = codex_mcp_config_overrides(
+        McpServerConfig(name="notes", transport=McpTransport.STDIO, command=("notes-server",)),
+        env_passthrough=harness_config.mcp_env_passthrough,
+        startup_timeout_s=harness_config.mcp_startup_timeout_s,
+        required=harness_config.mcp_required,
+        default_tools_approval_mode=harness_config.mcp_default_tools_approval_mode,
+    )
+    [env_vars] = [entry for entry in overrides if ".env_vars=" in entry]
+    assert json.loads(env_vars.split("=", 1)[1]) == config["mcp_env_passthrough"]
+
+
+@pytest.mark.asyncio
 async def test_start_without_rail_extensions_gives_the_cli_no_hooks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,

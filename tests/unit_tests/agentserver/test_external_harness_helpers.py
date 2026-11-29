@@ -19,7 +19,9 @@ from openjiuwen.harness_protocol import (
     DeliveryMode,
     HarnessCapability,
     HarnessCheckpoint,
+    HarnessEvent,
     HarnessState,
+    ProviderEvent,
     ResumePolicy,
     SendReceipt,
 )
@@ -712,6 +714,361 @@ async def test_checkpoint_provider_restores_matching_session_metadata(
     assert captured["checkpoint"] == checkpoint
 
 
+def _init_event(payload: dict[str, Any]) -> HarnessEvent:
+    return HarnessEvent(
+        sequence=1,
+        timestamp=0.0,
+        event=ProviderEvent(
+            provider="claude-code",
+            event_type="system/init",
+            schema_version="1",
+            payload=payload,
+        ),
+        host_session_id="commands-session",
+        agent_id="external_harness:claudecode:claude-expert",
+    )
+
+
+@pytest.mark.asyncio
+async def test_claude_session_keeps_the_commands_its_cli_reports(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    server_info = {
+        "commands": [
+            {
+                "name": "hello-probe",
+                "description": "Reply with HELLO-PROBE. (project)",
+                "argumentHint": "",
+            },
+            {"name": "compact", "description": "Free up context", "argumentHint": "<instructions>"},
+        ]
+    }
+    client = SimpleNamespace(get_server_info=AsyncMock(return_value=server_info))
+    io = SimpleNamespace(start=AsyncMock(), _harness=SimpleNamespace(_client=client))
+    captured: dict[str, Any] = {}
+    persisted: list[dict[str, Any]] = []
+    monkeypatch.setattr(external_harness_helpers, "create_harness", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "build_harness_context",
+        lambda **kwargs: SimpleNamespace(agent_name=kwargs["agent_name"]),
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "HarnessIOAdapter",
+        lambda received_harness, **kwargs: captured.update(kwargs) or io,
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "update_session_metadata",
+        lambda **kwargs: persisted.append(kwargs),
+    )
+
+    started = await external_harness_helpers.start_external_harness(
+        session_id="commands-session",
+        agent_template_name="claude-expert",
+        provider_name="claudecode",
+        runtime={"config": {}},
+        package_path=tmp_path / "claude-expert",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={},
+    )
+    observe = captured["event_observer"]
+    await external_harness_helpers._persist_cli_commands(started, "commands-session")
+    assert persisted == []
+
+    await observe(_init_event({
+        "slash_commands": ["hello-probe", "compact", "clear"],
+        "skills": ["dataviz"],
+    }))
+    await external_harness_helpers._persist_cli_commands(started, "commands-session")
+    await external_harness_helpers._persist_cli_commands(started, "commands-session")
+
+    assert len(persisted) == 1
+    assert persisted[0]["session_id"] == "commands-session"
+    assert persisted[0]["external_harness_commands"] == {
+        "provider": "claudecode",
+        "commands": [
+            {"name": "hello-probe", "description": "Reply with HELLO-PROBE. (project)", "argument_hint": ""},
+            {"name": "compact", "description": "Free up context", "argument_hint": "<instructions>"},
+            {"name": "clear", "description": "", "argument_hint": ""},
+        ],
+        "skills": ["dataviz"],
+    }
+
+    await observe(_init_event({"slash_commands": ["compact"], "skills": []}))
+    await external_harness_helpers._persist_cli_commands(started, "commands-session")
+    assert [item["name"] for item in persisted[-1]["external_harness_commands"]["commands"]] == ["compact"]
+
+
+@pytest.mark.asyncio
+async def test_codex_session_has_no_command_observer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(external_harness_helpers, "create_harness", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "build_harness_context",
+        lambda **kwargs: SimpleNamespace(agent_name=kwargs["agent_name"]),
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "HarnessIOAdapter",
+        lambda received_harness, **kwargs: captured.update(kwargs) or SimpleNamespace(start=AsyncMock()),
+    )
+
+    await external_harness_helpers.start_external_harness(
+        session_id="codex-session",
+        agent_template_name="codex-expert",
+        provider_name="codex",
+        runtime={"config": {}},
+        package_path=tmp_path / "codex-expert",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={},
+    )
+
+    assert "event_observer" not in captured
+
+
+def _provider_event(event_type: str, payload: dict[str, Any], timestamp: float = 0.0) -> HarnessEvent:
+    return HarnessEvent(
+        sequence=1,
+        timestamp=timestamp,
+        event=ProviderEvent(
+            provider="claude-code",
+            event_type=event_type,
+            schema_version="1",
+            payload=payload,
+        ),
+        host_session_id="permissions-session",
+        agent_id="external_harness:claudecode:claude-expert",
+    )
+
+
+@pytest.mark.asyncio
+async def test_claude_session_keeps_the_calls_its_cli_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    io = SimpleNamespace(start=AsyncMock())
+    captured: dict[str, Any] = {}
+    persisted: list[dict[str, Any]] = []
+    monkeypatch.setattr(external_harness_helpers, "create_harness", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "build_harness_context",
+        lambda **kwargs: SimpleNamespace(agent_name=kwargs["agent_name"]),
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "HarnessIOAdapter",
+        lambda received_harness, **kwargs: captured.update(kwargs) or io,
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "update_session_metadata",
+        lambda **kwargs: persisted.append(kwargs),
+    )
+
+    started = await external_harness_helpers.start_external_harness(
+        session_id="permissions-session",
+        agent_template_name="claude-expert",
+        provider_name="claudecode",
+        runtime={"config": {}},
+        package_path=tmp_path / "claude-expert",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={},
+    )
+    observe = captured["event_observer"]
+    await external_harness_helpers._persist_cli_permissions(started, "permissions-session")
+    assert persisted == []
+
+    request = AgentRequest(
+        request_id="blocked-request",
+        channel_id="web",
+        session_id="permissions-session",
+        req_method=ReqMethod.CHAT_SEND,
+        params={"query": "run curl"},
+    )
+    external_harness_helpers._begin_cli_permissions(started, request)
+    await observe(_provider_event("system/permission_denied", {
+        "tool_name": "Bash",
+        "tool_use_id": "toolu_1",
+        "decision_reason_type": "classifier",
+        "decision_reason": "The command carries a blocked token.",
+        "message": "Permission for this action was denied by the Claude Code auto mode classifier.",
+    }, timestamp=1764072000.5))
+    await observe(_provider_event("system/init", {"slash_commands": [], "skills": []}))
+    await external_harness_helpers._persist_cli_permissions(started, "permissions-session")
+
+    assert persisted[-1]["session_id"] == "permissions-session"
+    assert persisted[-1]["external_harness_permissions"] == {
+        "provider": "claudecode",
+        "request_id": "blocked-request",
+        "requested": None,
+        "modes": [],
+        "denied": [{
+            "tool": "Bash",
+            "call_id": "toolu_1",
+            "reason_type": "classifier",
+            "reason": "The command carries a blocked token.",
+            "at": 1764072000.5,
+        }],
+    }
+
+    external_harness_helpers._begin_cli_permissions(
+        started,
+        AgentRequest(
+            request_id="next-request",
+            channel_id="web",
+            session_id="permissions-session",
+            req_method=ReqMethod.CHAT_SEND,
+            params={"query": "say hi"},
+        ),
+    )
+    await external_harness_helpers._persist_cli_permissions(started, "permissions-session")
+    assert persisted[-1]["external_harness_permissions"] == {
+        "provider": "claudecode",
+        "request_id": "next-request",
+        "requested": None,
+        "modes": [],
+        "denied": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_claude_session_keeps_the_modes_its_cli_ran_a_turn_in(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    io = SimpleNamespace(start=AsyncMock())
+    captured: dict[str, Any] = {}
+    persisted: list[dict[str, Any]] = []
+    monkeypatch.setattr(external_harness_helpers, "create_harness", lambda **kwargs: SimpleNamespace())
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "build_harness_context",
+        lambda **kwargs: SimpleNamespace(agent_name=kwargs["agent_name"]),
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "HarnessIOAdapter",
+        lambda received_harness, **kwargs: captured.update(kwargs) or io,
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "update_session_metadata",
+        lambda **kwargs: persisted.append(kwargs),
+    )
+    started = await external_harness_helpers.start_external_harness(
+        session_id="permissions-session",
+        agent_template_name="claude-expert",
+        provider_name="claudecode",
+        runtime={"config": {}},
+        package_path=tmp_path / "claude-expert",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={},
+    )
+    observe = captured["event_observer"]
+
+    def request(request_id: str) -> AgentRequest:
+        return AgentRequest(
+            request_id=request_id,
+            channel_id="web",
+            session_id="permissions-session",
+            req_method=ReqMethod.CHAT_SEND,
+            params={"query": "work"},
+        )
+
+    # A plan approved in Auto: the CLI starts the turn in Plan and reports the change.
+    external_harness_helpers._begin_cli_permissions(started, request("plan-request"), "plan")
+    await observe(_provider_event("system/status", {"status": None, "permissionMode": "plan"}, 10.0))
+    await observe(_provider_event("system/init", {"permissionMode": "plan", "slash_commands": []}, 11.0))
+    await observe(_provider_event("system/status", {"status": "requesting"}, 12.0))
+    await observe(_provider_event("system/status", {"status": None, "permissionMode": "auto"}, 13.0))
+    await observe(_provider_event("system/status", {"status": None, "permissionMode": "auto"}, 14.0))
+    await external_harness_helpers._persist_cli_permissions(started, "permissions-session")
+    assert persisted[-1]["external_harness_permissions"] == {
+        "provider": "claudecode",
+        "request_id": "plan-request",
+        "requested": "plan",
+        "modes": [{"mode": "plan", "at": 11.0}, {"mode": "auto", "at": 13.0}],
+        "denied": [],
+    }
+
+    # Auto on a model without it: the CLI runs the turn in Manual.
+    external_harness_helpers._begin_cli_permissions(started, request("fallback-request"), "auto")
+    await observe(_provider_event("system/init", {"permissionMode": "default", "slash_commands": []}, 20.0))
+    await external_harness_helpers._persist_cli_permissions(started, "permissions-session")
+    report = persisted[-1]["external_harness_permissions"]
+    assert (report["requested"], report["modes"]) == ("auto", [{"mode": "default", "at": 20.0}])
+
+
+@pytest.mark.asyncio
+async def test_turn_end_keeps_the_calls_the_cli_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    persisted: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "update_session_metadata",
+        lambda **kwargs: persisted.append(kwargs),
+    )
+    io = _finished_external_io()
+    io._cli_permissions = {"request_id": "an-earlier-request", "denied": [{"tool": "Write"}]}
+
+    async def _send(query: Any) -> SendReceipt:
+        io._cli_permissions.setdefault("denied", []).append({
+            "tool": "Bash",
+            "call_id": "toolu_2",
+            "reason_type": "classifier",
+            "reason": "blocked",
+        })
+        return SendReceipt(message_id="message-1", turn_id="turn-1", accepted_mode=DeliveryMode.AUTO)
+
+    io.send = _send
+    adapter = SimpleNamespace(
+        _external_harness=io,
+        _external_harness_binding={
+            "kind": "external_harness",
+            "agent_template_name": "claude-expert",
+            "provider_name": "claudecode",
+        },
+        _parent_session_id="permissions-turn-session",
+        _external_harness_permission_mode="auto",
+    )
+    request = AgentRequest(
+        request_id="permissions-turn-request",
+        channel_id="web",
+        session_id="permissions-turn-session",
+        req_method=ReqMethod.CHAT_SEND,
+        params={"query": "run curl"},
+    )
+
+    async for _ in external_harness_helpers.process_external_harness_stream(
+        adapter,
+        request,
+        {"query": "run curl"},
+    ):
+        pass
+
+    kept = [item["external_harness_permissions"] for item in persisted if "external_harness_permissions" in item]
+    assert kept == [{
+        "provider": "claudecode",
+        "request_id": "permissions-turn-request",
+        "requested": "auto",
+        "modes": [],
+        "denied": [{"tool": "Bash", "call_id": "toolu_2", "reason_type": "classifier", "reason": "blocked"}],
+    }]
+
+
 def _finished_external_io() -> SimpleNamespace:
     async def _outputs():
         yield OutputSchema(
@@ -1180,6 +1537,51 @@ async def test_terminal_and_stop_persist_checkpoint(
 
     assert len(persisted) >= 1
     assert persisted[0]["session_harness_checkpoint"]["agent_template_name"] == "codex-expert"
+
+
+@pytest.mark.asyncio
+async def test_turn_end_keeps_the_commands_the_cli_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    persisted: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "update_session_metadata",
+        lambda **kwargs: persisted.append(kwargs),
+    )
+    io = _finished_external_io()
+    io._cli_commands = {"init": {"slash_commands": ["hello-probe"], "skills": []}}
+    io._harness = SimpleNamespace(_client=SimpleNamespace(get_server_info=AsyncMock(return_value=None)))
+    adapter = SimpleNamespace(
+        _external_harness=io,
+        _external_harness_binding={
+            "kind": "external_harness",
+            "agent_template_name": "claude-expert",
+            "provider_name": "claudecode",
+        },
+        _parent_session_id="commands-turn-session",
+    )
+    request = AgentRequest(
+        request_id="commands-turn-request",
+        channel_id="web",
+        session_id="commands-turn-session",
+        req_method=ReqMethod.CHAT_SEND,
+        params={"query": "/hello-probe"},
+    )
+
+    async for _ in external_harness_helpers.process_external_harness_stream(
+        adapter,
+        request,
+        {"query": "/hello-probe"},
+    ):
+        pass
+
+    kept = [item["external_harness_commands"] for item in persisted if "external_harness_commands" in item]
+    assert kept == [{
+        "provider": "claudecode",
+        "commands": [{"name": "hello-probe", "description": "", "argument_hint": ""}],
+        "skills": [],
+    }]
 
 
 @pytest.mark.asyncio

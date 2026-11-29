@@ -525,6 +525,8 @@ async def test_start_without_rail_extensions_gives_the_cli_no_hooks(
     await _start(tmp_path, {"model": {"model": "haiku", "api_base": "https://example.invalid"}})
 
     assert "settings" not in captured["create"]["config"]
+    # A Claude Code session also observes the CLI's report of its commands.
+    assert callable(captured["io"].pop("event_observer"))
     assert captured["io"] == {"emit_turn_lifecycle": True}
 
 

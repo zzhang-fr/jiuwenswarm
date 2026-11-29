@@ -62,6 +62,8 @@ class _MetadataWriteOptions:
     replace_harness_checkpoint: bool = False
     # Capture caller ContextVars (TenantContext / sessions dir) for async writer.
     context: contextvars.Context = dataclass_field(default_factory=contextvars.copy_context, compare=False, repr=False)
+    replace_harness_commands: bool = False
+    replace_harness_permissions: bool = False
 
 
 # ---------- 异步写入队列(与 session_history 保持一致的模式) ----------
@@ -790,6 +792,28 @@ def _write_metadata_unfenced(
             to_write["session_harness_checkpoint"] = copy.deepcopy(
                 current["session_harness_checkpoint"]
             )
+        # The commands an External Harness CLI reported are written only by
+        # the end of its turn; a stale queued snapshot keeps the newer value.
+        if (
+            current is not None
+            and isinstance(current.get("external_harness_commands"), dict)
+            and not options.replace_harness_commands
+        ):
+            to_write = to_write.copy()
+            to_write["external_harness_commands"] = copy.deepcopy(
+                current["external_harness_commands"]
+            )
+        # The permissions of an External Harness CLI's turn are written only
+        # by the end of that turn; a stale queued snapshot keeps the newer value.
+        if (
+            current is not None
+            and isinstance(current.get("external_harness_permissions"), dict)
+            and not options.replace_harness_permissions
+        ):
+            to_write = to_write.copy()
+            to_write["external_harness_permissions"] = copy.deepcopy(
+                current["external_harness_permissions"]
+            )
 
         if options.preserve_pin_fields and current is not None:
             to_write = _merge_pin_fields(current, to_write)
@@ -1044,6 +1068,8 @@ def _enqueue_write(  # pylint: disable=too-many-arguments,huawei-too-many-argume
     owns_moa_enabled: bool = False,
     replace_harness_checkpoint: bool = False,
     preserve_equipment: bool = True,
+    replace_harness_commands: bool = False,
+    replace_harness_permissions: bool = False,
 ) -> None:
     """将写入操作放入异步队列,队列满时退化为同步写。
 
@@ -1085,6 +1111,8 @@ def _enqueue_write(  # pylint: disable=too-many-arguments,huawei-too-many-argume
         write_revision=revision,
         owns_moa_enabled=owns_moa_enabled,
         replace_harness_checkpoint=replace_harness_checkpoint,
+        replace_harness_commands=replace_harness_commands,
+        replace_harness_permissions=replace_harness_permissions,
     )
     if sync_write:
         # P2: sync_write 路径同样需要 rebind 版本检查 —— set_session_pinned 等
@@ -1295,6 +1323,8 @@ def update_session_metadata(
     session_equipment: dict[str, Any] | None = None,
     session_runtime_binding: dict[str, Any] | None = None,
     session_harness_checkpoint: dict[str, Any] | None = None,
+    external_harness_commands: dict[str, Any] | None = None,
+    external_harness_permissions: dict[str, Any] | None = None,
     group_members: list[dict[str, Any]] | None = None,
     conversation_type: str | None = None,
     organization_owner_stopped: bool | None = None,
@@ -1403,6 +1433,14 @@ def update_session_metadata(
             metadata["session_harness_checkpoint"] = copy.deepcopy(
                 session_harness_checkpoint
             )
+        if external_harness_commands is not None:
+            metadata["external_harness_commands"] = copy.deepcopy(
+                external_harness_commands
+            )
+        if external_harness_permissions is not None:
+            metadata["external_harness_permissions"] = copy.deepcopy(
+                external_harness_permissions
+            )
         if isinstance(team_leader_identity, dict):
             metadata["team_leader_identity"] = copy.deepcopy(team_leader_identity)
         if isinstance(team_group_identity, dict):
@@ -1500,6 +1538,14 @@ def update_session_metadata(
             )
         if is_paused is not None:
             metadata["is_paused"] = bool(is_paused)
+        if external_harness_commands is not None:
+            metadata["external_harness_commands"] = copy.deepcopy(
+                external_harness_commands
+            )
+        if external_harness_permissions is not None:
+            metadata["external_harness_permissions"] = copy.deepcopy(
+                external_harness_permissions
+            )
 
         # 更新最后消息时间(可由 touch_last_message_at=False 关闭,供置顶重编号等
         # 非消息操作复用本函数而不腐蚀 last_message_at 语义)
@@ -1534,6 +1580,8 @@ def update_session_metadata(
         owns_moa_enabled=moa_enabled is not None,
         replace_harness_checkpoint=session_harness_checkpoint is not None,
         preserve_equipment=session_equipment is None,
+        replace_harness_commands=external_harness_commands is not None,
+        replace_harness_permissions=external_harness_permissions is not None,
     )
 
 

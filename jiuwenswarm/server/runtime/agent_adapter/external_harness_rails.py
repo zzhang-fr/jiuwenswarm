@@ -51,7 +51,8 @@ list is read when the session's harness starts.
 Context. The texts the rails append to
 ``extra["external_harness"]["context"]`` in ``before_invoke`` reach the model
 with the turn's message, as the ``additionalContext`` of a
-``UserPromptSubmit`` hook, for both CLIs.
+``UserPromptSubmit`` hook, for both CLIs, followed by Swarm's own fields of a
+message the person sent (``add_turn_context``).
 
 Timeouts. The CLI lets a tool call run when a hook has not answered within the
 hook's ``timeout``. The hooks are therefore registered with an explicit
@@ -496,6 +497,13 @@ class ExternalHarnessRails:
         state.context = "\n\n".join(str(text) for text in texts if str(text).strip())
         state.turn_open = True
         return None
+
+    def add_turn_context(self, session_id: str, text: str) -> None:
+        """Add a text to the context the turn's ``UserPromptSubmit`` hook gives the model."""
+        if not str(text).strip():
+            return
+        state = self._state(session_id)
+        state.context = "\n\n".join(part for part in (state.context, str(text)) if part)
 
     def turn_is_open(self, session_id: str) -> bool:
         state = self._sessions.get(session_id)

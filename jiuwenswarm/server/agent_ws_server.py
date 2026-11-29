@@ -3651,6 +3651,9 @@ class AgentWebSocketServer:
             if request.req_method == ReqMethod.SESSION_PLAN_STATUS:
                 await self._handle_session_plan_status(ws, request, send_lock)
                 return
+            if request.req_method == ReqMethod.SESSION_PERMISSION_MODE:
+                await self._handle_session_permission_mode(ws, request, send_lock)
+                return
             if request.req_method == ReqMethod.SESSION_INPUT_INTENT:
                 await self._handle_session_input_intent(ws, request, send_lock)
                 return
@@ -4513,6 +4516,66 @@ class AgentWebSocketServer:
     @staticmethod
     def _session_may_hold_plan_state(request: AgentRequest, session_id: str) -> bool:
         return _SERVER_PLAN_CONTROLLER.may_hold_state(request, session_id)
+
+    async def _handle_session_permission_mode(
+        self,
+        ws: Any,
+        request: AgentRequest,
+        send_lock: asyncio.Lock,
+    ) -> None:
+        """``session.permission_mode``: set the permission mode of an External Harness session now.
+
+        The mode is kept with the session's binding for its later turns, and
+        a running CLI of the session is given it at once, while a turn runs
+        too (``set_external_harness_permission_mode``): a plan whose approval
+        waits then continues in the mode the person chose. The answer's
+        ``status`` says what came of it (``applied``, ``next_turn``, ``pending``
+        or ``refused``), and ``applied`` whether the running CLI took it now.
+        """
+        from jiuwenswarm.server.runtime.agent_adapter.external_harness_helpers import (
+            set_external_harness_permission_mode,
+        )
+
+        params = request.params if isinstance(request.params, dict) else {}
+        sid = str(params.get("session_id") or request.session_id or "").strip()
+        mode = params.get("permission_mode")
+        try:
+            if not sid:
+                raise ValueError("session_id is required")
+            adapter = None
+            agents_by_channel = getattr(self._agent_manager, "agents", None) or {}
+            for channel_agents in agents_by_channel.values() if isinstance(agents_by_channel, dict) else ():
+                for agent in channel_agents.values() if isinstance(channel_agents, dict) else ():
+                    getter = getattr(agent, "get_external_harness_session_adapter", None)
+                    adapter = getter(sid) if callable(getter) else None
+                    if adapter is not None:
+                        break
+                if adapter is not None:
+                    break
+            status = await set_external_harness_permission_mode(adapter, sid, mode)
+            resp = AgentResponse(
+                request_id=request.request_id,
+                channel_id=request.channel_id,
+                ok=True,
+                payload={
+                    "session_id": sid, "permission_mode": mode,
+                    "applied": status == "applied", "status": status,
+                },
+                metadata=request.metadata,
+            )
+        except ValueError as exc:
+            resp = AgentResponse(
+                request_id=request.request_id,
+                channel_id=request.channel_id,
+                ok=False,
+                payload={"error": str(exc), "code": "BAD_REQUEST"},
+                metadata=request.metadata,
+            )
+        if getattr(resp, "agent_ref", None) is None:
+            resp.agent_ref = request.agent_ref
+        wire = encode_agent_response_for_wire(resp, response_id=request.request_id)
+        async with send_lock:
+            await send_wire_payload(ws, wire)
 
     async def _handle_session_plan_status(
         self,

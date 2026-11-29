@@ -2921,6 +2921,71 @@ def test_external_harness_checkpoint_survives_stale_snapshot(sessions_dir):
     assert metadata["session_harness_checkpoint"] == checkpoint
 
 
+def test_external_harness_commands_are_kept_and_survive_stale_snapshot(sessions_dir):
+    from jiuwenswarm.server.runtime.session.session_metadata import (
+        _enqueue_write,
+        get_session_metadata,
+        init_session_metadata,
+        update_session_metadata,
+    )
+
+    session_id = "external-commands-stale"
+    init_session_metadata(session_id=session_id, channel_id="web")
+    stale = get_session_metadata(session_id, cache_bust=True)
+    commands = {
+        "provider": "claudecode",
+        "commands": [{"name": "hello-probe", "description": "Say hello. (project)", "argument_hint": ""}],
+        "skills": [],
+    }
+    update_session_metadata(
+        session_id=session_id,
+        external_harness_commands=commands,
+        touch_last_message_at=False,
+        cache_bust=True,
+        sync_write=True,
+    )
+    assert get_session_metadata(session_id, cache_bust=True)["external_harness_commands"] == commands
+
+    _enqueue_write(session_id, stale, sync_write=True)
+
+    metadata = get_session_metadata(session_id, cache_bust=True)
+    assert metadata["external_harness_commands"] == commands
+
+
+def test_external_harness_permissions_are_kept_and_survive_stale_snapshot(sessions_dir):
+    from jiuwenswarm.server.runtime.session.session_metadata import (
+        _enqueue_write,
+        get_session_metadata,
+        init_session_metadata,
+        update_session_metadata,
+    )
+
+    session_id = "external-permissions-stale"
+    init_session_metadata(session_id=session_id, channel_id="web")
+    stale = get_session_metadata(session_id, cache_bust=True)
+    permissions = {
+        "provider": "claudecode",
+        "request_id": "blocked-request",
+        "requested": "auto",
+        "modes": [{"mode": "auto", "at": 1764072000.0}],
+        "denied": [{"tool": "Bash", "call_id": "toolu_1", "reason_type": "classifier", "reason": "blocked",
+                    "at": 1764072001.5}],
+    }
+    update_session_metadata(
+        session_id=session_id,
+        external_harness_permissions=permissions,
+        touch_last_message_at=False,
+        cache_bust=True,
+        sync_write=True,
+    )
+    assert get_session_metadata(session_id, cache_bust=True)["external_harness_permissions"] == permissions
+
+    _enqueue_write(session_id, stale, sync_write=True)
+
+    metadata = get_session_metadata(session_id, cache_bust=True)
+    assert metadata["external_harness_permissions"] == permissions
+
+
 class TestRebindSessionProjectConcurrency:
     """覆盖 P1 关键场景：rebind 的 sync 写入与队列中陈旧异步快照的竞态。
 

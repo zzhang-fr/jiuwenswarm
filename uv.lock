@@ -19,11 +19,11 @@ resolution-markers = [
 
 [manifest]
 overrides = [
-    { name = "openjiuwen", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
-    { name = "openjiuwen", extras = ["claude"], marker = "extra == 'claude'", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
-    { name = "openjiuwen", extras = ["codex"], marker = "extra == 'codex'", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
-    { name = "openjiuwen", extras = ["cua"], marker = "extra == 'cua'", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
-    { name = "openjiuwen", extras = ["postgres", "zmq"], marker = "extra == 'distribute'", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
+    { name = "openjiuwen", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
+    { name = "openjiuwen", extras = ["claude"], marker = "extra == 'claude'", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
+    { name = "openjiuwen", extras = ["codex"], marker = "extra == 'codex'", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
+    { name = "openjiuwen", extras = ["cua"], marker = "extra == 'cua'", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
+    { name = "openjiuwen", extras = ["postgres", "zmq"], marker = "extra == 'distribute'", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
     { name = "openjiuwen-e2a", git = "https://gitcode.com/openJiuwen/agent-protocol.git?subdirectory=openjiuwen-e2a&rev=10ad4a2eeff11e0600c06a8235a797c5dd9f0a38" },
     { name = "openjiuwen-runtime-foundation", specifier = "==0.1.2b1" },
 ]
@@ -86,7 +86,7 @@ wheels = [
 [[package]]
 name = "agent-gateway"
 version = "0.0.1"
-source = { git = "https://github.com/zzhang-fr/agent-gateway.git?rev=68afe08fe11b444990107d108b5fcfb63d4c21c7#68afe08fe11b444990107d108b5fcfb63d4c21c7" }
+source = { git = "https://github.com/zzhang-fr/agent-gateway.git?rev=13f5999256dcf3fa14bee5022308ab3578e93263#13f5999256dcf3fa14bee5022308ab3578e93263" }
 dependencies = [
     { name = "aiohttp" },
     { name = "aiosqlite" },
@@ -4131,7 +4131,7 @@ wheels = [
 [[package]]
 name = "openjiuwen"
 version = "0.1.21"
-source = { git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7#1532c11d7ea4fbdaa74eb094e76400692d54fbb7" }
+source = { git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1#4a9896fa8205c2347651dec32cb1b2c86f577ae1" }
 dependencies = [
     { name = "agentdescent" },
     { name = "aiofiles" },
@@ -7636,7 +7636,7 @@ requires-dist = [
     { name = "a2ui-agent-sdk", specifier = "==0.2.1" },
     { name = "a2ui-agent-sdk", marker = "extra == 'harmony'", specifier = "==0.2.1" },
     { name = "a4p", specifier = "==0.1.0" },
-    { name = "agent-gateway", git = "https://github.com/zzhang-fr/agent-gateway.git?rev=68afe08fe11b444990107d108b5fcfb63d4c21c7" },
+    { name = "agent-gateway", git = "https://github.com/zzhang-fr/agent-gateway.git?rev=13f5999256dcf3fa14bee5022308ab3578e93263" },
     { name = "aiosqlite", specifier = ">=0.22.1,<0.23" },
     { name = "aiosqlite", marker = "extra == 'harmony'", specifier = ">=0.22.1" },
     { name = "anthropic", specifier = ">=0.40.0,<1.0.0" },
@@ -7689,12 +7689,12 @@ requires-dist = [
     { name = "mutagen", specifier = ">=1.47.0,<2" },
     { name = "mutagen", marker = "extra == 'harmony'", specifier = ">=1.47.0" },
     { name = "numpy", specifier = ">=1.24.0,<3" },
-    { name = "openjiuwen", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
-    { name = "openjiuwen", marker = "extra == 'harmony'", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
-    { name = "openjiuwen", extras = ["claude"], marker = "extra == 'claude'", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
-    { name = "openjiuwen", extras = ["codex"], marker = "extra == 'codex'", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
-    { name = "openjiuwen", extras = ["cua"], marker = "extra == 'cua'", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
-    { name = "openjiuwen", extras = ["postgres", "zmq"], marker = "extra == 'distribute'", git = "https://github.com/zzhang-fr/agent-core.git?rev=1532c11d7ea4fbdaa74eb094e76400692d54fbb7" },
+    { name = "openjiuwen", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
+    { name = "openjiuwen", marker = "extra == 'harmony'", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
+    { name = "openjiuwen", extras = ["claude"], marker = "extra == 'claude'", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
+    { name = "openjiuwen", extras = ["codex"], marker = "extra == 'codex'", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
+    { name = "openjiuwen", extras = ["cua"], marker = "extra == 'cua'", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
+    { name = "openjiuwen", extras = ["postgres", "zmq"], marker = "extra == 'distribute'", git = "https://github.com/zzhang-fr/agent-core.git?rev=4a9896fa8205c2347651dec32cb1b2c86f577ae1" },
     { name = "openjiuwen-computeruse", git = "https://gitcode.com/openJiuwen/computer-use.git?rev=c0e29a0fa0e1026934589b68564ac67c38a4c4e3" },
     { name = "openjiuwen-e2a", git = "https://gitcode.com/openJiuwen/agent-protocol.git?subdirectory=openjiuwen-e2a&rev=10ad4a2eeff11e0600c06a8235a797c5dd9f0a38" },
     { name = "openjiuwen-runtime-foundation", specifier = "==0.1.2b1" },

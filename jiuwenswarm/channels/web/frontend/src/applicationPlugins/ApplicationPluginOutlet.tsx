@@ -7,7 +7,7 @@ import type {
   ApplicationPluginTaskRuntimeProps,
 } from './types';
 import { createPluginPagesRelay, intersectRects, type PluginPageRect } from './pluginPages';
-import { createPluginDesktopRelay, type PluginDesktopGrants } from './pluginDesktop';
+import { createPluginDesktopRelay, sessionFolderOf, type PluginDesktopGrants } from './pluginDesktop';
 import { webRequest } from '../services/webClient';
 import './applicationPlugins.css';
 
@@ -157,10 +157,9 @@ function usePluginDesktop(frame: RefObject<HTMLIFrameElement | null>, contributi
       // The outlet draws a plugin page as a section of its own, shown for no session, so it binds no session and
       // the relay refuses `openFile` (SESSION_NOT_BOUND). A host view that shows a frame for a session passes it
       // as `session`.
-      sessionFolder: async (sessionId) => {
-        const meta = await webRequest<{ project_dir?: unknown }>('session.get_metadata', { session_id: sessionId });
-        return typeof meta?.project_dir === 'string' && meta.project_dir.trim() ? meta.project_dir.trim() : null;
-      },
+      sessionFolder: async (sessionId) => sessionFolderOf(
+        await webRequest<unknown>('session.get_metadata', { session_id: sessionId }),
+      ),
     }, contribution.plugin_id, grants, frameKey);
     const onMessage = (event: MessageEvent) => relay.onMessage(event);
     window.addEventListener('message', onMessage);

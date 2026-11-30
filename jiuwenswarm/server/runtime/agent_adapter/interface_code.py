@@ -2300,7 +2300,10 @@ class JiuwenSwarmCodeAdapter(JiuWenSwarmDeepAdapter):
         """Select one Coding memory implementation for the main agent and code_agent."""
         config_base = self._active_code_config()
         jiuwen = self.uses_jiuwen_coding_memory()
-        enabled = is_memory_enabled("code", config_base)
+        # Both the native and the jiuwen rail are built-in memory, so
+        # memory.engine gates both.
+        enabled = (is_memory_enabled("code", config_base)
+                   and is_builtin_memory_allowed(config_base))
         entry_mode = (getattr(self, "_memory_entry_mode", None)
                       or getattr(self, "_session_instance_mode", None)
                       or getattr(self, "_last_mode", None) or "code")
@@ -2309,7 +2312,6 @@ class JiuwenSwarmCodeAdapter(JiuWenSwarmDeepAdapter):
 
         if jiuwen:
             enabled = (enabled and get_memory_mode(config_base) == "local"
-                       and is_builtin_memory_allowed(config_base)
                        and not getattr(self, "_eternal_conversation_enabled", False))
         if not enabled:
             self._coding_memory_rail = None

@@ -13,6 +13,31 @@ from jiuwenswarm.server.runtime.agent_adapter import interface as interface_modu
 from jiuwenswarm.server.runtime.session import session_history
 
 
+@pytest.mark.parametrize(
+    "engine, mode, expected",
+    [
+        ("builtin", "agent", True),
+        ("both", "agent", True),
+        ("none", "agent", False),
+        ("external", "agent", False),
+        ("builtin", "code.normal", True),
+        ("none", "code.normal", False),
+    ],
+)
+def test_auto_memory_follows_the_memory_engine(engine, mode, expected) -> None:
+    """memory.engine none or external keeps the built-in auto-memory from writing."""
+    config = {
+        "auto_memory_enabled": True,
+        "memory": {"engine": engine},
+        "modes": {
+            "agent": {"memory": {"enabled": True}},
+            "code": {"memory": {"enabled": True, "auto_coding_memory": True}},
+        },
+    }
+
+    assert interface_module._auto_memory_on(mode, config) is expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("jiuwen", [False, True])
 async def test_auto_memory_uses_live_session_adapter(

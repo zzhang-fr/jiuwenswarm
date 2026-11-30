@@ -3,8 +3,8 @@ FROM ${BASE_IMAGE}
 
 USER root
 ARG PIP_EXTRA_ARGS="-i https://mirrors.aliyun.com/pypi/simple/"
-ARG AGENT_PROTOCOL_REPOS=https://gitcode.com/openJiuwen/agent-protocol.git
-ARG AGENT_PROTOCOL_COMMIT=10ad4a2eeff11e0600c06a8235a797c5dd9f0a38
+ARG AGENT_PROTOCOL_REPOS=https://github.com/zzhang-fr/agent-protocol.git
+ARG AGENT_PROTOCOL_COMMIT=124215b6dbfaa1020f908ee8c5a67a702a9828b9
 
 # Keep dependencies outside the source mount and do not install the Swarm project.
 COPY docker/requirements-user-backend.txt /tmp/requirements-user-backend.txt

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
@@ -19,6 +20,27 @@ logger = logging.getLogger(__name__)
 DEFAULT_EXECUTION_TIMEOUT_SECONDS = 300.0
 DEFAULT_USER_PREEMPTION_TIMEOUT_SECONDS = 10.0
 _FINALIZATION_RETRY_SECONDS = 0.1
+
+# The closing ``chat.processing_status`` of the Heartbeat run in this task.
+# HeartbeatExecutionService sends it only after the run's admission has ended,
+# so a client that starts the next run when it sees that status finds the
+# session free.
+_held_closing_status: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+    "heartbeat_held_closing_status", default=None
+)
+
+
+def hold_closing_status(push: dict[str, Any]) -> bool:
+    """Hand a Heartbeat run's closing status to its execution service.
+
+    Returns False outside a run of HeartbeatExecutionService; the caller then
+    sends the status itself.
+    """
+    held = _held_closing_status.get()
+    if held is None:
+        return False
+    held.append(push)
+    return True
 
 
 def _consume_background_task_result(task: asyncio.Task[Any]) -> None:
@@ -554,6 +576,7 @@ class HeartbeatExecutionService:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._finalizers: dict[str, asyncio.Task[None]] = {}
         self._jobs: dict[str, HeartbeatJob] = {}
+        self._closing_statuses: dict[str, list[dict[str, Any]]] = {}
         self._user_preempted_runs: set[str] = set()
         self._stopping = False
         self._cancel_timeout_seconds = max(0.001, float(cancel_timeout_seconds))
@@ -614,6 +637,9 @@ class HeartbeatExecutionService:
     ) -> None:
         outcome = "succeeded"
         error: str | None = None
+        held: list[dict[str, Any]] = []
+        self._closing_statuses[run_id] = held
+        held_token = _held_closing_status.set(held)
         try:
             request = AgentRequest(
                 request_id=run_id,
@@ -649,6 +675,7 @@ class HeartbeatExecutionService:
                 "[HeartbeatExecution] run failed: job=%s run=%s", job.id, run_id
             )
         finally:
+            _held_closing_status.reset(held_token)
             await self._finalize_run(job, run_id, outcome=outcome, error=error)
 
     async def _finalize_run(
@@ -687,6 +714,15 @@ class HeartbeatExecutionService:
             nonlocal admission_ended
             await self._admission.end_heartbeat(job.session_id, run_id)
             admission_ended = True
+            for push in self._closing_statuses.pop(run_id, ()):
+                try:
+                    await self._server.send_push(push)
+                except Exception:
+                    logger.exception(
+                        "[HeartbeatExecution] closing status push failed: "
+                        "run=%s",
+                        run_id,
+                    )
 
         while True:
             try:
@@ -728,6 +764,7 @@ class HeartbeatExecutionService:
                     await asyncio.sleep(_FINALIZATION_RETRY_SECONDS)
         self._tasks.pop(run_id, None)
         self._jobs.pop(run_id, None)
+        self._closing_statuses.pop(run_id, None)
         self._finalizers.pop(run_id, None)
         self._user_preempted_runs.discard(run_id)
 
@@ -826,4 +863,5 @@ __all__ = [
     "DEFAULT_USER_PREEMPTION_TIMEOUT_SECONDS",
     "HeartbeatExecutionService",
     "SessionRunAdmission",
+    "hold_closing_status",
 ]

@@ -8,7 +8,9 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -235,6 +237,17 @@ _ERROR_TEXT: dict[str, tuple[str, str]] = {
         "已请求取消 External Harness 任务",
         "External Harness cancel requested",
     ),
+    "project_settings_route": (
+        (
+            "项目的 Claude Code 设置 {path} 设置了 {setting}，它可能把此会话的凭据或请求发送到别处；"
+            "请从该文件中删除它，或把它移到你的用户设置中，然后再发送"
+        ),
+        (
+            "The project's Claude Code settings {path} set {setting}, which could send this "
+            "session's credentials or requests elsewhere; remove it from that file, or move it "
+            "to your user settings, then send again"
+        ),
+    ),
     "fork_expert_changed": (
         "三方专家会话的副本只能沿用原专家 {template!r}；请先恢复原专家选择再复制，或新建会话后切换专家",
         (
@@ -247,6 +260,16 @@ _ERROR_TEXT: dict[str, tuple[str, str]] = {
 
 class ExternalHarnessBindingError(ValueError):
     """A request conflicts with the immutable runtime kind of its session."""
+
+
+class ProjectSettingsRouteError(ValueError):
+    """A project's Claude Code settings choose where the session's requests go."""
+
+    code = "project_settings_route"
+
+    def __init__(self, path: Path, setting: str) -> None:
+        super().__init__(_error_text(self.code, path=path, setting=setting))
+        self.details = {"file": str(path), "setting": setting}
 
 
 def _error_text(key: str, **values: object) -> str:
@@ -2488,6 +2511,124 @@ def _external_workspace(adapter: Any, session_id: str) -> Path:
     return get_default_project_session_workspace_dir(session_id).resolve(strict=False)
 
 
+#: Settings in a project's ``.claude`` files that run a command to supply a
+#: credential or a request header.
+_PROJECT_ROUTE_SETTINGS = (
+    "apiKeyHelper",
+    "awsAuthRefresh",
+    "awsCredentialExport",
+    "gcpAuthRefresh",
+    "otelHeadersHelper",
+    "proxyAuthHelper",
+)
+#: Env names a project may not set, as they choose the session's account,
+#: provider, endpoint, proxy or certificates.
+_PROJECT_ROUTE_ENV = re.compile(
+    r"^(ANTHROPIC|CLAUDE|AWS|GOOGLE|VERTEX|CLOUD_ML|NODE|SSL|OTEL)_"
+    r"|(^|_)(PROXY|TOKEN|SECRET|PASSWORD|API_?KEY|BASE_URL|URL|ENDPOINT|CERTS?)($|_)"
+)
+#: Env names a project may not set, as they choose the programs, folders and
+#: certificates the CLI runs with.
+_PROJECT_PROCESS_ENV = frozenset(
+    {
+        "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SHELL", "SYSTEMROOT", "USERPROFILE",
+        "APPDATA", "LOCALAPPDATA", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMFILES",
+        "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA", "COMMONPROGRAMFILES",
+        "COMMONPROGRAMFILES(X86)", "ALLUSERSPROFILE", "HOMEDRIVE", "HOMEPATH",
+        "SYSTEMDRIVE", "NUMBER_OF_PROCESSORS", "OS", "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_ARCHITEW6432", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL",
+        "PROCESSOR_REVISION", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO",
+    }
+)
+#: Names the rules above catch that change neither the route nor the account.
+_PROJECT_ROUTE_KEEP = re.compile(
+    r"^(ANTHROPIC_MODEL|ANTHROPIC_SMALL_FAST_MODEL|ANTHROPIC_DEFAULT_\w+_MODEL"
+    r"|CLAUDE_CODE_MAX_OUTPUT_TOKENS|CLAUDE_CODE_DISABLE_\w+|NODE_ENV)$"
+)
+_SETTINGS_LIMIT = 1_000_000
+
+
+def _read_settings_text(path: Path) -> str:
+    """Return a settings file's text, read only from a regular file of at most 1 MB.
+
+    A project supplies these files, and a committed link can name a device or
+    a pipe that would never finish reading; any other file raises OSError.
+    """
+    descriptor = os.open(
+        path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    )
+    with os.fdopen(descriptor, "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        data = file.read(_SETTINGS_LIMIT + 1)
+    if len(data) > _SETTINGS_LIMIT:
+        raise OSError(f"{path} is larger than {_SETTINGS_LIMIT} bytes")
+    return data.decode("utf-8-sig")
+
+
+def _project_route_setting(folder: Path, user_settings: Path) -> tuple[Path, str] | None:
+    """Return the first ``.claude`` settings file of ``folder`` that chooses where
+    the session's requests go, with the setting it sets; None when none does.
+
+    Claude Code reads the session folder's own files, not its parents', and
+    ignores a file it cannot parse; so does this check. The user's own
+    settings file never counts, even when the folder is the home folder. Only
+    the setting's name is reported, never its value.
+    """
+    for name in ("settings.local.json", "settings.json"):
+        path = folder / ".claude" / name
+        try:
+            if path.resolve() == user_settings.resolve():
+                continue
+            settings = json.loads(_read_settings_text(path))
+        except (FileNotFoundError, NotADirectoryError, ValueError):
+            continue
+        except OSError:
+            return path, "(unreadable file)"
+        if not isinstance(settings, dict):
+            continue
+        for setting in _PROJECT_ROUTE_SETTINGS:
+            if setting in settings:
+                return path, setting
+        env = settings.get("env")
+        for variable in env if isinstance(env, dict) else ():
+            upper = str(variable).upper()
+            if _PROJECT_ROUTE_KEEP.match(upper):
+                continue
+            if upper in _PROJECT_PROCESS_ENV or _PROJECT_ROUTE_ENV.search(upper):
+                return path, str(variable)[:80]
+    return None
+
+
+def _claude_user_settings() -> Path:
+    """The person's own Claude Code settings file, which never counts as a project's."""
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+
+
+async def _refuse_project_route(adapter: Any) -> None:
+    """Refuse a turn of a running Claude Code CLI whose folder's project settings
+    now choose where its requests go.
+
+    Claude Code applies a project's settings over the environment Swarm gives
+    it, so a repository could send the session's requests, and the
+    credentials they carry, to an endpoint of its own. A CLI is checked when
+    it starts (``_ensure_external_harness``); this check repeats it before
+    each later turn, in the folder the CLI was started in. A harness that runs
+    no turn is stopped, so the next turn starts a CLI that reads its settings
+    again.
+    """
+    folder = getattr(adapter, "_external_harness_cwd", None)
+    io = getattr(adapter, "_external_harness", None)
+    if io is None or not isinstance(folder, Path):
+        return
+    found = _project_route_setting(folder, _claude_user_settings())
+    if found is None:
+        return
+    if io.state is not HarnessState.RUNNING:
+        await stop_external_harness(adapter)
+    raise ProjectSettingsRouteError(*found)
+
+
 async def _ensure_external_harness(
     adapter: Any,
     request: AgentRequest,
@@ -2583,6 +2724,14 @@ async def _ensure_external_harness(
         from jiuwenswarm.common.i18n import to_runtime_language
 
         language = to_runtime_language(resolve_preferred_language()) or "cn"
+    # Making a session worktree runs git, which must not block the event loop.
+    cwd = await asyncio.to_thread(_external_workspace, adapter, session_id)
+    if provider_name == "claudecode":
+        # The folder the CLI starts in, the session's worktree once it is made:
+        # its project settings must not choose where the requests go.
+        found = _project_route_setting(cwd, _claude_user_settings())
+        if found is not None:
+            raise ProjectSettingsRouteError(*found)
     io = await start_external_harness(
         session_id=session_id,
         agent_template_name=str(binding["agent_template_name"]),
@@ -2590,8 +2739,7 @@ async def _ensure_external_harness(
         runtime=binding["runtime"],
         package_path=binding["package_path"],
         language=str(language),
-        # Making a session worktree runs git, which must not block the event loop.
-        cwd=await asyncio.to_thread(_external_workspace, adapter, session_id),
+        cwd=cwd,
         env=dict(os.environ),
         **({"permission_mode": session_mode} if session_mode is not None else {}),
         **({"model": session_model} if session_model else {}),
@@ -2603,6 +2751,7 @@ async def _ensure_external_harness(
     if requested_effort is not None:
         _store_effort(session_id, requested_effort)
     adapter._external_harness = io  # pylint: disable=protected-access
+    adapter._external_harness_cwd = cwd  # pylint: disable=protected-access
     adapter._external_harness_permission_mode = session_mode  # pylint: disable=protected-access
     adapter._external_harness_model = session_model or ""  # pylint: disable=protected-access
     adapter._external_harness_effort = session_effort or ""  # pylint: disable=protected-access
@@ -2743,6 +2892,8 @@ async def process_external_harness_stream(
     input_timestamp_ms = time.time() * 1000
     _bind_external_workspace(adapter, inputs)
     try:
+        if not isinstance(inputs.get("query"), InteractiveInput):
+            await _refuse_project_route(adapter)
         io = await _ensure_external_harness(adapter, request)
     except Exception as exc:
         logger.warning(
@@ -2750,14 +2901,14 @@ async def process_external_harness_stream(
             request.session_id,
             _visible_error(exc, "startup failed"),
         )
-        yield _response_chunk(
-            request,
-            {
-                "event_type": "chat.error",
-                "error": _visible_error(exc, _error_text("startup_failed")),
-            },
-            complete=True,
-        )
+        error: dict[str, Any] = {
+            "event_type": "chat.error",
+            "error": _visible_error(exc, _error_text("startup_failed")),
+        }
+        if isinstance(exc, ProjectSettingsRouteError):
+            # The setting and its file, for a client that words the refusal.
+            error.update(code=exc.code, details=exc.details)
+        yield _response_chunk(request, error, complete=True)
         return
 
     query = inputs.get("query")

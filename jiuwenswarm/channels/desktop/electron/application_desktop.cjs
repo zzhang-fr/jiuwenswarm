@@ -10,6 +10,8 @@ const CHANNEL = 'desktop:plugin:';
 const MAX_FRAMES = 16;
 const FRAME_KEY = /^[A-Za-z0-9_.:-]{1,200}$/;
 const PLUGIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
+const SESSION_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
+const MAX_TITLE = 200;
 const MAX_URL = 4096;
 const MAX_PATH = 4096;
 // Code editors whose address opens a file at a line, or a folder, in order of preference. A file is never handed to
@@ -115,13 +117,59 @@ function createLinkTrust(file) {
 /** A trust that remembers nothing: every address is confirmed. */
 const NO_TRUST = { has: () => false, add: () => {} };
 
+const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * The sessions whose files the person let a plugin open, per plugin, kept in a JSON file of the desktop's own data
+ * folder: `{version: 1, plugins: {<plugin id>: {<session id>: <folder>}}}`. A consent holds for the session's folder
+ * it names; a request for the same session in another folder asks again. A file that cannot be read counts as empty;
+ * the confirmation then shows again.
+ */
+function createSessionConsent(file) {
+  let plugins = {};
+  try {
+    const data = JSON.parse(fsSync.readFileSync(file, 'utf8'));
+    if (data && data.version === 1 && isObject(data.plugins)) plugins = data.plugins;
+  } catch {
+    plugins = {};
+  }
+  const sessionsOf = pluginId => (Object.hasOwn(plugins, pluginId) && isObject(plugins[pluginId]) ? plugins[pluginId] : {});
+  function save() {
+    try {
+      fsSync.mkdirSync(nodePath.dirname(file), { recursive: true });
+      fsSync.writeFileSync(file, JSON.stringify({ version: 1, plugins }, null, 2), { mode: 0o600 });
+    } catch {
+      // Kept for this run only; the confirmation shows again after a restart.
+    }
+  }
+  return {
+    has: (pluginId, sessionId, folder) => Object.hasOwn(sessionsOf(pluginId), sessionId)
+      && sessionsOf(pluginId)[sessionId] === folder,
+    add(pluginId, sessionId, folder) {
+      plugins = { ...plugins, [pluginId]: { ...sessionsOf(pluginId), [sessionId]: folder } };
+      save();
+    },
+    /** Forgets a deleted session for every plugin. */
+    forgetSession(sessionId) {
+      if (!Object.keys(plugins).some(pluginId => Object.hasOwn(sessionsOf(pluginId), sessionId))) return;
+      plugins = Object.fromEntries(Object.keys(plugins).map(pluginId => [pluginId,
+        Object.fromEntries(Object.entries(sessionsOf(pluginId)).filter(([id]) => id !== sessionId))]));
+      save();
+    },
+  };
+}
+
+/** A consent store that remembers nothing: every session is confirmed. */
+const NO_CONSENT = { has: () => false, add: () => {}, forgetSession: () => {} };
+
 /**
  * Desktop actions an application plugin's frame asks for: the renderer that drew the frame relays them, only those
  * the plugin's manifest declares. This module checks each request again, asks the person where the action needs
  * it, and acts on it with the desktop's own services.
  */
 function createApplicationDesktop({
-  ipcMain, shell, dialog, app, getMainWindow, linkTrust = NO_TRUST, spawn = childProcess.spawn,
+  ipcMain, shell, dialog, app, getMainWindow, linkTrust = NO_TRUST, sessionConsent = NO_CONSENT,
+  spawn = childProcess.spawn,
 }) {
   const frames = new Map();
   // The folders the person chose for each plugin through the system dialog, for as long as the app runs.
@@ -238,6 +286,24 @@ function createApplicationDesktop({
     return { open: response === 0, remember: rememberable && response === 0 && checkboxChecked === true };
   }
 
+  // The person lets a plugin open a session's files once, in a dialog of the desktop's own that names the plugin, the
+  // session's title and its folder, with Cancel as the default. Allow is kept for that plugin, session and folder.
+  async function confirmSessionFiles(frame, title, folder) {
+    const owner = main();
+    if (!alive(owner)) return false;
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'question',
+      buttons: ['Allow', 'Cancel'],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+      message: `Let the plugin ${frame.pluginId} open the files of this session?`,
+      detail: `${title}\n\nIn the folder ${folder}\n\nThe plugin can then open the session's files and folders in your code `
+        + 'editor and show them in the file manager. You will not be asked again for this session.',
+    });
+    return response === 0;
+  }
+
   const actions = {
     // The person picks a folder in the system dialog; it becomes one the plugin's commands may run in.
     async chooseFolder(frame, params) {
@@ -285,13 +351,28 @@ function createApplicationDesktop({
       stopCommand(running);
       return { cancelled: true };
     },
-    // The renderer names the session's folder, which it reads from Swarm's own session record.
+    // The renderer names the session's folder and title, which it reads from Swarm's own session record. Nothing of
+    // the session opens until the person allows this plugin to open its files; one consent covers opening a file at a
+    // line, opening a folder and showing either in the file manager.
     async openFile(frame, params) {
       if (!frame.sessionFiles) throw new Error('ACTION_NOT_DECLARED');
       const keys = Object.keys(params).sort().join(',');
-      if (keys !== 'folder,line,path,reveal' || typeof params.reveal !== 'boolean'
-        || !(params.line === null || (Number.isSafeInteger(params.line) && params.line > 0))) throw new Error('SCHEMA_ERROR');
-      const found = await insideFolder(params.folder, params.path);
+      if (keys !== 'folder,line,path,reveal,sessionId,title' || typeof params.reveal !== 'boolean'
+        || !(params.line === null || (Number.isSafeInteger(params.line) && params.line > 0))
+        || typeof params.sessionId !== 'string' || !SESSION_ID.test(params.sessionId)
+        || typeof params.title !== 'string' || !params.title || params.title.length > MAX_TITLE
+        || /\p{Cc}/u.test(params.title)) throw new Error('SCHEMA_ERROR');
+      const root = typeof params.folder === 'string' && nodePath.isAbsolute(params.folder)
+        ? await fs.realpath(params.folder).catch(() => null) : null;
+      if (!root) throw new Error('FILE_NOT_IN_SESSION_FOLDER');
+      if (!sessionConsent.has(frame.pluginId, params.sessionId, root)) {
+        const allowed = await confirmSessionFiles(frame, params.title, root);
+        // The frame may have gone while the person answered: then nothing is recorded and nothing opens.
+        if (frames.get(frame.key) !== frame) throw new Error('FRAME_NOT_ATTACHED');
+        if (!allowed) return { opened: false };
+        sessionConsent.add(frame.pluginId, params.sessionId, root);
+      }
+      const found = await insideFolder(root, params.path);
       if (!found) throw new Error('FILE_NOT_IN_SESSION_FOLDER');
       if (params.reveal) {
         shell.showItemInFolder(found.real);
@@ -359,6 +440,12 @@ function createApplicationDesktop({
     return actions[request.action](frame, request.params);
   });
   register('detach', frameKey => forget(frameKey));
+  // The renderer reports a session Swarm deleted; no plugin keeps a consent for it.
+  register('forget-session', sessionId => {
+    if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) throw new Error('Invalid session');
+    sessionConsent.forgetSession(sessionId);
+    return true;
+  });
 
   return {
     /** A frame's commands stop when the frame leaves, when the main window navigates and when its renderer exits. */
@@ -371,6 +458,6 @@ function createApplicationDesktop({
 }
 
 module.exports = {
-  createApplicationDesktop, commandEnvironment, createLinkTrust, editorUrl, externalUrl, insideFolder, linkPatterns,
-  shellCommand,
+  createApplicationDesktop, commandEnvironment, createLinkTrust, createSessionConsent, editorUrl, externalUrl,
+  insideFolder, linkPatterns, shellCommand,
 };

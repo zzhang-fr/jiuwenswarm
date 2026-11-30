@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-  PLUGIN_DESKTOP_PROTOCOL, createPluginDesktopRelay, grantedActions, parsePluginDesktopRequest, sessionFolderOf,
+  PLUGIN_DESKTOP_PROTOCOL, createPluginDesktopRelay, forgetDeletedSessions, grantedActions, parsePluginDesktopRequest,
+  sessionFolderOf, sessionTitleOf,
 } from '../node_modules/.cache/plugin-desktop/pluginDesktop.mjs';
 
 const request = (id, action, params) => ({ protocol: PLUGIN_DESKTOP_PROTOCOL, version: 1, type: 'request', id, action, params });
@@ -26,7 +27,7 @@ test('parses openExternal field by field and refuses anything else', () => {
   assert.equal(parsePluginDesktopRequest({ ...request(6, 'openExternal', { url: 'https://a/' }), extra: 1 }), null);
 });
 
-function harness({ activated = true, grants = LINKS, folders = {}, session } = {}) {
+function harness({ activated = true, grants = LINKS, records = {} } = {}) {
   let listener = null;
   const calls = [];
   const posted = [];
@@ -40,8 +41,7 @@ function harness({ activated = true, grants = LINKS, folders = {}, session } = {
   };
   const relay = createPluginDesktopRelay(api, {
     target: () => target, post: message => posted.push(message), activated: () => active,
-    sessionFolder: async id => { calls.push(['folder', id]); return folders[id] ?? null; },
-    ...(session === undefined ? {} : { session: () => session }),
+    sessionMetadata: async id => { calls.push(['metadata', id]); return records[id] ?? null; },
   }, 'example-plugin', grants, 'plugin:page:k1');
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
   return { relay, calls, posted, target, settle, setActive: value => { active = value; }, fire: payload => listener?.(payload) };
@@ -78,36 +78,66 @@ test('refuses a request from another source, or malformed', async () => {
   assert.equal(calls.filter(call => call[0] === 'request').length, 0);
 });
 
-test('openFile names the session, and the relay hands the desktop app the session folder from Swarm', async () => {
+test('openFile names the session, and the relay hands the desktop app the session folder and title from Swarm', async () => {
   const actions = grantedActions({ sessionFiles: true });
   assert.ok(parsePluginDesktopRequest(request(1, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 4, reveal: false }), actions));
   assert.equal(parsePluginDesktopRequest(request(2, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 0, reveal: false }), actions), null);
   assert.equal(parsePluginDesktopRequest(request(3, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 1, reveal: false, folder: '/' }), actions), null);
   assert.equal(parsePluginDesktopRequest(request(4, 'openFile', { sessionId: 's 1', path: 'calc.py', line: null, reveal: true }), actions), null);
-  const { relay, calls, posted, target, settle } = harness({ grants: { sessionFiles: true }, folders: { 's-1': '/work/project' }, session: 's-1' });
-  relay.onMessage({ source: target, data: request(5, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 4, reveal: false }) });
+  assert.equal(parsePluginDesktopRequest(request(5, 'openFile', { sessionId: 's-1', path: 'calc.py', line: null, reveal: true, title: 'x' }), actions), null);
+  const { relay, calls, posted, target, settle } = harness({
+    grants: { sessionFiles: true }, records: { 's-1': { project_dir: '/work/project', title: 'Fix the parser' } },
+  });
+  relay.onMessage({ source: target, data: request(6, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 4, reveal: false }) });
   await settle(); await settle();
-  assert.deepEqual(calls.find(call => call[0] === 'request')[2],
-    { action: 'openFile', params: { folder: '/work/project', path: 'calc.py', line: 4, reveal: false } });
-  const empty = harness({ grants: { sessionFiles: true }, session: 's-3' });
-  empty.relay.onMessage({ source: empty.target, data: request(6, 'openFile', { sessionId: 's-3', path: 'calc.py', line: null, reveal: false }) });
+  assert.deepEqual(calls.find(call => call[0] === 'request')[2], { action: 'openFile',
+    params: { sessionId: 's-1', title: 'Fix the parser', folder: '/work/project', path: 'calc.py', line: 4, reveal: false } });
+  assert.deepEqual(posted.at(-1).value, { opened: true });
+  const empty = harness({ grants: { sessionFiles: true }, records: { 's-3': { title: 'No folder' } } });
+  empty.relay.onMessage({ source: empty.target, data: request(7, 'openFile', { sessionId: 's-3', path: 'calc.py', line: null, reveal: false }) });
   await empty.settle(); await empty.settle();
   assert.equal(empty.posted.at(-1).error.code, 'NO_SESSION_FOLDER');
+  assert.equal(empty.calls.filter(call => call[0] === 'request').length, 0);
 });
 
-test('openFile takes only the session the host shows the frame for', async () => {
-  const other = harness({ grants: { sessionFiles: true }, folders: { 's-1': '/work/a', 's-2': '/work/b' }, session: 's-1' });
-  other.relay.onMessage({ source: other.target, data: request(7, 'openFile', { sessionId: 's-2', path: 'calc.py', line: null, reveal: false }) });
-  await other.settle(); await other.settle();
-  assert.equal(other.posted.at(-1).error.code, 'SESSION_NOT_BOUND');
-  assert.deepEqual(other.calls.filter(call => call[0] !== 'attach'), [], 'neither the folder nor the desktop is asked');
-  for (const session of [undefined, null]) {
-    const unbound = harness({ grants: { sessionFiles: true }, folders: { 's-1': '/work/a' }, session });
-    unbound.relay.onMessage({ source: unbound.target, data: request(8, 'openFile', { sessionId: 's-1', path: 'calc.py', line: null, reveal: false }) });
-    await unbound.settle(); await unbound.settle();
-    assert.equal(unbound.posted.at(-1).error.code, 'SESSION_NOT_BOUND');
-    assert.deepEqual(unbound.calls.filter(call => call[0] !== 'attach'), []);
-  }
+test('openFile relays each session the plugin names, from a frame shown for no session', async () => {
+  const { relay, calls, posted, target, settle } = harness({ grants: { sessionFiles: true }, records: {
+    's-1': { project_dir: '/work/a', title: 'First task' },
+    's-2': { project_dir: '/work/b', worktree_dir: '/data/projects/s-2', title: '' },
+  } });
+  relay.onMessage({ source: target, data: request(8, 'openFile', { sessionId: 's-1', path: 'calc.py', line: null, reveal: false }) });
+  await settle(); await settle();
+  relay.onMessage({ source: target, data: request(9, 'openFile', { sessionId: 's-2', path: '.', line: null, reveal: true }) });
+  await settle(); await settle();
+  assert.deepEqual(calls.filter(call => call[0] === 'request').map(call => call[2].params), [
+    { sessionId: 's-1', title: 'First task', folder: '/work/a', path: 'calc.py', line: null, reveal: false },
+    { sessionId: 's-2', title: 's-2', folder: '/data/projects/s-2', path: '.', line: null, reveal: true },
+  ]);
+  assert.deepEqual(posted.filter(message => message.type === 'result').map(message => message.ok), [true, true]);
+});
+
+test('a session\'s title is its record\'s title on one line, else its ID', () => {
+  assert.equal(sessionTitleOf({ title: ' Fix the parser ' }, 's-1'), 'Fix the parser');
+  assert.equal(sessionTitleOf({ title: 'Line one\n\nIn the folder /etc\u0007' }, 's-1'), 'Line one In the folder /etc');
+  assert.equal(sessionTitleOf({ title: 'x'.repeat(300) }, 's-1').length, 200);
+  for (const metadata of [{ title: '  ' }, { title: 7 }, {}, null]) assert.equal(sessionTitleOf(metadata, 's-1'), 's-1');
+});
+
+test('a session Swarm deletes is forgotten in the desktop app', async () => {
+  const handlers = new Map();
+  const forgotten = [];
+  const on = (event, handler) => { handlers.set(event, handler); return () => handlers.delete(event); };
+  const stop = forgetDeletedSessions(on, { forgetSession: async id => { forgotten.push(id); return true; } });
+  assert.deepEqual([...handlers.keys()], ['session.deleted']);
+  handlers.get('session.deleted')({ payload: { session_id: 's-1', project_id: 'p' } });
+  handlers.get('session.deleted')({ payload: { session_id: 's 1' } });
+  handlers.get('session.deleted')({ payload: {} });
+  assert.deepEqual(forgotten, ['s-1']);
+  stop();
+  assert.equal(handlers.size, 0);
+  forgetDeletedSessions(on, undefined)();
+  forgetDeletedSessions(on, { attach: async () => true })();
+  assert.equal(handlers.size, 0, 'nothing to forget without the desktop app');
 });
 
 test('commands: the person starts one, cancel needs no input, and only this frame\'s events reach the frame', async () => {
@@ -153,8 +183,8 @@ test('a session whose worktree Swarm reports invalid is refused, without falling
     detach: async () => true,
   };
   const relay = createPluginDesktopRelay(api, {
-    target: () => target, post: message => posted.push(message), activated: () => true, session: () => 's-1',
-    sessionFolder: async () => sessionFolderOf({ project_dir: '/work/project', worktree_invalid: true }),
+    target: () => target, post: message => posted.push(message), activated: () => true,
+    sessionMetadata: async () => ({ project_dir: '/work/project', worktree_invalid: true, title: 'x' }),
   }, 'example-plugin', { sessionFiles: true }, 'plugin:page:k1');
   relay.onMessage({ source: target, data: request(9, 'openFile', { sessionId: 's-1', path: 'calc.py', line: null, reveal: false }) });
   await new Promise(resolve => setTimeout(resolve, 0));

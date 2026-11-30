@@ -90,6 +90,7 @@ from jiuwenswarm.common.config import get_config
 from jiuwenswarm.common.runtime_workspace import RuntimeWorkspacePaths
 from jiuwenswarm.common.context_keys import (
     JIUWENSWARM_CHANNEL_CONTEXT_KEY,
+    JIUWENSWARM_REQUEST_ID_CONTEXT_KEY,
     JIUWENSWARM_SKIP_A2UI_CONTEXT_KEY,
 )
 from jiuwenswarm.common.input_guard import InputTooLongError
@@ -172,6 +173,7 @@ def _with_request_runtime_context(
     *,
     channel: str,
     skip_a2ui: bool,
+    request_id: str,
 ) -> dict[str, Any]:
     """Return a copy of ``run`` carrying JiuwenSwarm request metadata."""
     run_data = dict(run) if isinstance(run, dict) else {}
@@ -180,6 +182,7 @@ def _with_request_runtime_context(
     raw_extra = context.get("extra")
     extra = dict(raw_extra) if isinstance(raw_extra, dict) else {}
     extra[JIUWENSWARM_CHANNEL_CONTEXT_KEY] = channel
+    extra[JIUWENSWARM_REQUEST_ID_CONTEXT_KEY] = request_id
     if skip_a2ui:
         extra[JIUWENSWARM_SKIP_A2UI_CONTEXT_KEY] = True
     context["extra"] = extra
@@ -2377,6 +2380,7 @@ class JiuWenSwarm:
             inputs.get("run"),
             channel=request_channel,
             skip_a2ui=skip_a2ui,
+            request_id=str(request.request_id or ""),
         )
         # Only Host-authenticated provenance may select Agent/tool input. Never
         # trust a client-supplied copy inside the SDK's extensible run context.

@@ -2281,7 +2281,7 @@ async def test_start_external_harness_pins_the_claude_route(monkeypatch, tmp_pat
         env={"ANTHROPIC_API_KEY": "host-key"},
     )
 
-    settings = json.loads(captured["config"]["settings"])
+    settings = json.loads(Path(captured["config"]["settings"]).read_text(encoding="utf-8"))
     assert settings["env"]["ANTHROPIC_API_KEY"] == "host-key"
     assert settings["env"]["HTTPS_PROXY"] == "http://expert-proxy.example"
     assert settings["env"]["ANTHROPIC_BASE_URL"] == ""
@@ -2318,3 +2318,104 @@ async def test_project_settings_are_read_off_the_event_loop(tmp_path, monkeypatc
         assert await _claude_turn(adapter, index) == [{"event_type": "chat.final", "content": "answer"}]
         await other
     start.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_claude_settings_reach_the_cli_by_path_only(monkeypatch, tmp_path):
+    import stat
+
+    sdk = pytest.importorskip("claude_agent_sdk")
+    from claude_agent_sdk._internal.transport.subprocess_cli import (
+        SubprocessCLITransport,
+    )
+    from openjiuwen.harness_providers.claudecode.config import ClaudeCodeHarnessConfig
+    from openjiuwen.harness_providers.claudecode.options import build_claude_options
+
+    user = tmp_path / "user"
+    user.mkdir()
+    (user / "settings.json").write_text(
+        json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": "dummy-user-oauth"}}), encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user))
+    monkeypatch.setenv("AWS_SESSION_TOKEN", "dummy-aws-session")
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        external_harness_helpers, "create_harness", lambda **kwargs: captured.update(kwargs) or SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        external_harness_helpers, "build_harness_context",
+        lambda **kwargs: SimpleNamespace(agent_name=kwargs["agent_name"]),
+    )
+    io = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+    monkeypatch.setattr(external_harness_helpers, "HarnessIOAdapter", lambda received, **kwargs: io)
+    endpoint = {"model": "haiku", "api_base": "http://127.0.0.1:9/endpoint", "api_key": "dummy-endpoint-key"}
+
+    started = await external_harness_helpers.start_external_harness(
+        session_id="path-session",
+        agent_template_name="claude-expert",
+        provider_name="claudecode",
+        runtime={"config": {"model": endpoint}},
+        package_path=tmp_path / "claude-expert",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={"ANTHROPIC_API_KEY": "dummy-host-key"},
+    )
+
+    config = ClaudeCodeHarnessConfig.from_mapping(captured["config"])
+    options = build_claude_options(
+        sdk=sdk, config=config, model=config.model, cwd=str(tmp_path), env={}, system_prompt="",
+        session_id=None, resume=None, mcp_servers={}, can_use_tool=None, stderr=None,
+    )
+    transport = SubprocessCLITransport(prompt="hi", options=options)
+    transport._cli_path = "claude"  # resolved at connect; the arguments do not depend on it
+    command = transport._build_command()
+    path = Path(captured["config"]["settings"])
+    assert command[command.index("--settings") + 1] == str(path)
+    secrets = ("dummy-user-oauth", "dummy-aws-session", "dummy-host-key", "dummy-endpoint-key")
+    assert not [secret for secret in secrets if secret in " ".join(command)]
+    # The file holds them, for its owner only; the endpoint wins over the pinned route.
+    if sys.platform != "win32":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    assert settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "dummy-user-oauth"
+    assert settings["env"]["AWS_SESSION_TOKEN"] == "dummy-aws-session"
+    assert settings["env"]["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:9/endpoint"
+    assert settings["env"]["ANTHROPIC_AUTH_TOKEN"] == "dummy-endpoint-key"
+
+    # Stopping the harness removes the file and its folder.
+    await external_harness_helpers.stop_external_harness(SimpleNamespace(_external_harness=started))
+    assert not path.exists() and not path.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_claude_settings_file_is_removed_when_the_start_fails(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "user"))
+    written: list[Path] = []
+    write = external_harness_helpers._write_private_settings
+    monkeypatch.setattr(
+        external_harness_helpers, "_write_private_settings", lambda text: written.append(write(text)) or written[-1],
+    )
+    monkeypatch.setattr(
+        external_harness_helpers, "create_harness", lambda **kwargs: SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        external_harness_helpers, "build_harness_context",
+        lambda **kwargs: SimpleNamespace(agent_name=kwargs["agent_name"]),
+    )
+    io = SimpleNamespace(start=AsyncMock(side_effect=RuntimeError("no CLI")))
+    monkeypatch.setattr(external_harness_helpers, "HarnessIOAdapter", lambda received, **kwargs: io)
+
+    with pytest.raises(RuntimeError, match="no CLI"):
+        await external_harness_helpers.start_external_harness(
+            session_id="failed-session",
+            agent_template_name="claude-expert",
+            provider_name="claudecode",
+            runtime={"config": {}},
+            package_path=tmp_path / "claude-expert",
+            language="en",
+            cwd=tmp_path / "workspace",
+            env={},
+        )
+    [path] = written
+    assert not path.exists() and not path.parent.exists()

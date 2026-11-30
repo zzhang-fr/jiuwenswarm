@@ -1265,16 +1265,58 @@ async def start_external_harness(
             provider_name=provider_name,
             agent_template_name=agent_template_name,
         )
+    settings_file: Path | None = None
     if provider_name == "claudecode":
-        # The route of the CLI's requests is pinned above a project's .claude files.
+        # The route of the CLI's requests is pinned above a project's .claude
+        # files, in a file the CLI is given by its path.
         try:
-            config["settings"] = await asyncio.to_thread(
-                _pinned_claude_settings, config, {**env, **_session_env(session_id, agent_template_name)},
+            config, settings_file = await asyncio.to_thread(
+                _claude_launch_settings, config, {**env, **_session_env(session_id, agent_template_name)},
             )
         except (TypeError, ValueError) as exc:
             if rails is not None:
                 rails.release_session(session_id)
             raise ValueError(_error_text("invalid_runtime_config", detail=exc)) from exc
+    try:
+        return await _start_external_io(
+            session_id=session_id,
+            agent_template_name=agent_template_name,
+            provider_name=provider_name,
+            package_path=package_path,
+            language=language,
+            cwd=cwd,
+            env=env,
+            config=config,
+            rails=rails,
+            asks=asks,
+            mode=mode,
+            settings_file=settings_file,
+        )
+    except BaseException:
+        _remove_private_settings(settings_file)
+        raise
+
+
+async def _start_external_io(
+    *,
+    session_id: str,
+    agent_template_name: str,
+    provider_name: str,
+    package_path: str | Path,
+    language: str,
+    cwd: str | Path,
+    env: Mapping[str, str],
+    config: dict[str, Any],
+    rails: Any,
+    asks: bool,
+    mode: str,
+    settings_file: Path | None,
+) -> HarnessIOAdapter:
+    """Create and start the harness of ``start_external_harness`` from its prepared ``config``.
+
+    ``settings_file`` is kept on the returned adapter, for
+    ``stop_external_harness`` to remove.
+    """
     if provider_name == "codex":
         # The Codex provider takes no permission mode; the session's policy is set on its client after start.
         config.pop("permission_mode", None)
@@ -1351,6 +1393,7 @@ async def start_external_harness(
     if observers:
         io._cli_commands = cli_commands  # pylint: disable=protected-access
         io._cli_permissions = cli_permissions  # pylint: disable=protected-access
+    io._claude_settings_file = settings_file  # pylint: disable=protected-access
     await io.start(context)
     if asks:
         await _apply_permission_mode(io, mode, provider_name)
@@ -1920,7 +1963,10 @@ async def stop_external_harness(adapter: Any) -> None:
     session_id = str(getattr(adapter, "_parent_session_id", None) or "")
     if session_id:
         await _persist_external_harness_checkpoint(adapter, io, session_id)
-    await io.stop()
+    try:
+        await io.stop()
+    finally:
+        _remove_private_settings(getattr(io, "_claude_settings_file", None))
     if session_id:
         from jiuwenswarm.server.runtime.agent_adapter.external_harness_rails import (
             close_external_harness_session,
@@ -2693,14 +2739,58 @@ def _claude_route_pins(settings: str | None, launch_env: Mapping[str, str]) -> s
     return json.dumps({**pinned, **base, "env": {**pinned_env, **(env if isinstance(env, dict) else {})}})
 
 
-def _pinned_claude_settings(config: Mapping[str, Any], context_env: Mapping[str, str]) -> str:
-    """Return the ``settings`` of a Claude Code harness ``config`` with the route pinned,
-    for the CLI environment agent-core builds from it and ``context_env``."""
+def _write_private_settings(text: str) -> Path:
+    """Write ``text`` to a new settings file only its owner can read, in a new private folder."""
+    folder = Path(tempfile.mkdtemp(prefix="jiuwenswarm-claude-"))
+    path = folder / "settings.json"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        file.write(text)
+    return path
+
+
+def _remove_private_settings(path: Path | None) -> None:
+    """Remove a settings file ``_write_private_settings`` wrote, and its folder."""
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+        path.parent.rmdir()
+    except OSError:
+        logger.warning("Could not remove the Claude Code settings file %s", path)
+
+
+def _claude_launch_settings(
+    config: Mapping[str, Any], context_env: Mapping[str, str],
+) -> tuple[dict[str, Any], Path]:
+    """Return a Claude Code harness ``config`` whose ``settings`` is the path of a private file.
+
+    The file holds the configured settings with the route pinned
+    (``_claude_route_pins``) for the CLI environment agent-core builds from
+    ``config`` and ``context_env``. The model endpoint and ``settings_env``,
+    which agent-core would otherwise merge into an inline ``--settings``
+    value, are written into the file's ``env`` instead and left out of the
+    returned ``config``, so the CLI's arguments carry the path and no value.
+    """
     from openjiuwen.harness_providers.claudecode.config import ClaudeCodeHarnessConfig
     from openjiuwen.harness_providers.claudecode.options import build_process_env
 
     launch_env = build_process_env(ClaudeCodeHarnessConfig.from_mapping(dict(config)), context_env)
-    return _claude_route_pins(config.get("settings"), launch_env)
+    settings = json.loads(_claude_route_pins(config.get("settings"), launch_env))
+    over = dict(config.get("settings_env") or {})
+    launched = {key: value for key, value in config.items() if key != "settings_env"}
+    model = config.get("model")
+    if isinstance(model, Mapping):
+        # As agent-core's model_settings: the endpoint wins over the other settings.
+        if model.get("api_base"):
+            over["ANTHROPIC_BASE_URL"] = str(model["api_base"])
+        if model.get("api_key"):
+            over["ANTHROPIC_AUTH_TOKEN"] = str(model["api_key"])
+        launched["model"] = {key: value for key, value in model.items() if key not in ("api_base", "api_key")}
+    settings["env"] = {**settings["env"], **over}
+    path = _write_private_settings(json.dumps(settings))
+    launched["settings"] = str(path)
+    return launched, path
 
 
 async def _refuse_project_route(adapter: Any) -> None:

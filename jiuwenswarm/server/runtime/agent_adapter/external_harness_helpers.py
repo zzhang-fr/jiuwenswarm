@@ -1265,6 +1265,16 @@ async def start_external_harness(
             provider_name=provider_name,
             agent_template_name=agent_template_name,
         )
+    if provider_name == "claudecode":
+        # The route of the CLI's requests is pinned above a project's .claude files.
+        try:
+            config["settings"] = await asyncio.to_thread(
+                _pinned_claude_settings, config, {**env, **_session_env(session_id, agent_template_name)},
+            )
+        except (TypeError, ValueError) as exc:
+            if rails is not None:
+                rails.release_session(session_id)
+            raise ValueError(_error_text("invalid_runtime_config", detail=exc)) from exc
     if provider_name == "codex":
         # The Codex provider takes no permission mode; the session's policy is set on its client after start.
         config.pop("permission_mode", None)
@@ -2600,28 +2610,116 @@ def _project_route_setting(folder: Path, user_settings: Path) -> tuple[Path, str
     return None
 
 
-def _claude_user_settings() -> Path:
-    """The person's own Claude Code settings file, which never counts as a project's."""
-    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+def _claude_user_settings(env: Mapping[str, str] | None = None) -> Path:
+    """The person's own Claude Code settings file, which never counts as a project's.
+
+    ``env`` is the CLI's environment; the process environment when omitted.
+    """
+    config_dir = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
+    return Path(config_dir or Path.home() / ".claude") / "settings.json"
+
+
+#: The env names Claude Code reads to choose the endpoint, the account, the
+#: provider, the proxy and the certificates of its own model requests.
+_CLAUDE_ROUTE_PINS = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_UNIX_SOCKET", "ANTHROPIC_CONFIG_DIR", "ANTHROPIC_PROFILE",
+    "ANTHROPIC_IDENTITY_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_VERTEX_PROJECT_ID",
+    "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_AUTH_TOKEN", "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE", "ANTHROPIC_AWS_API_KEY", "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL", "ANTHROPIC_GOOGLE_CLOUD_PROJECT",
+    "CLAUDE_CODE_API_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_GATEWAY_TOKEN", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY",
+    "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_HTTP_PROXY", "CLAUDE_CODE_HTTPS_PROXY",
+    "CLAUDE_CODE_PROXY_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+    "CLAUDE_CODE_SKIP_MANTLE_AUTH", "CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH",
+    "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH",
+    "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_BEDROCK", "AWS_ENDPOINT_URL_BEDROCK_RUNTIME",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI", "GOOGLE_APPLICATION_CREDENTIALS",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
+    "NODE_EXTRA_CA_CERTS", "NODE_TLS_REJECT_UNAUTHORIZED", "NODE_USE_ENV_PROXY", "NODE_OPTIONS",
+)
+
+
+def _user_settings(path: Path) -> dict[str, Any]:
+    """Return the user's own settings, or an empty object when they cannot be read."""
+    try:
+        settings = json.loads(_read_settings_text(path))
+    except (OSError, ValueError):
+        return {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def _claude_route_pins(settings: str | None, launch_env: Mapping[str, str]) -> str:
+    """Return the CLI ``settings`` JSON with the route of its requests pinned.
+
+    Claude Code applies the ``--settings`` value over a project's ``.claude``
+    files, also when a file changes while the CLI runs. Each name of
+    ``_CLAUDE_ROUTE_PINS`` and each setting of ``_PROJECT_ROUTE_SETTINGS`` is
+    set there to the value the CLI has without a project's files: the user's
+    own settings first, then ``launch_env``, the CLI's environment. A name
+    neither sets is pinned to an empty value, which the CLI reads as unset.
+    A key ``settings`` sets itself keeps its value.
+
+    Raises:
+        ValueError: ``settings`` is not a JSON object.
+    """
+    base: dict[str, Any] = {}
+    if settings is not None and str(settings).strip():
+        try:
+            parsed = json.loads(settings)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("settings must be a JSON object to pin the route of the CLI") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("settings must be a JSON object to pin the route of the CLI")
+        base = parsed
+    user = _user_settings(_claude_user_settings(launch_env))
+    user_env = user.get("env") if isinstance(user.get("env"), dict) else {}
+    pinned_env: dict[str, str] = {}
+    for name in _CLAUDE_ROUTE_PINS:
+        value = user_env.get(name)
+        pinned_env[name] = value if isinstance(value, str) else str(launch_env.get(name) or "")
+    pinned: dict[str, Any] = {
+        setting: user[setting] if isinstance(user.get(setting), str) else ""
+        for setting in _PROJECT_ROUTE_SETTINGS
+    }
+    env = base.get("env")
+    return json.dumps({**pinned, **base, "env": {**pinned_env, **(env if isinstance(env, dict) else {})}})
+
+
+def _pinned_claude_settings(config: Mapping[str, Any], context_env: Mapping[str, str]) -> str:
+    """Return the ``settings`` of a Claude Code harness ``config`` with the route pinned,
+    for the CLI environment agent-core builds from it and ``context_env``."""
+    from openjiuwen.harness_providers.claudecode.config import ClaudeCodeHarnessConfig
+    from openjiuwen.harness_providers.claudecode.options import build_process_env
+
+    launch_env = build_process_env(ClaudeCodeHarnessConfig.from_mapping(dict(config)), context_env)
+    return _claude_route_pins(config.get("settings"), launch_env)
 
 
 async def _refuse_project_route(adapter: Any) -> None:
     """Refuse a turn of a running Claude Code CLI whose folder's project settings
     now choose where its requests go.
 
-    Claude Code applies a project's settings over the environment Swarm gives
-    it, so a repository could send the session's requests, and the
-    credentials they carry, to an endpoint of its own. A CLI is checked when
-    it starts (``_ensure_external_harness``); this check repeats it before
-    each later turn, in the folder the CLI was started in. A harness that runs
-    no turn is stopped, so the next turn starts a CLI that reads its settings
-    again.
+    The CLI's settings pin the names Claude Code reads for its own requests
+    (``_claude_route_pins``); this check refuses every route setting a project
+    sets. A CLI is checked when it starts (``_ensure_external_harness``); this
+    check repeats it before each later turn, in the folder the CLI was started
+    in. A harness that runs no turn is stopped, so the next turn starts a CLI
+    that reads its settings again. The files are read in a worker thread, so a
+    slow folder does not hold the event loop.
     """
     folder = getattr(adapter, "_external_harness_cwd", None)
     io = getattr(adapter, "_external_harness", None)
     if io is None or not isinstance(folder, Path):
         return
-    found = _project_route_setting(folder, _claude_user_settings())
+    found = await asyncio.to_thread(_project_route_setting, folder, _claude_user_settings())
     if found is None:
         return
     if io.state is not HarnessState.RUNNING:
@@ -2729,7 +2827,7 @@ async def _ensure_external_harness(
     if provider_name == "claudecode":
         # The folder the CLI starts in, the session's worktree once it is made:
         # its project settings must not choose where the requests go.
-        found = _project_route_setting(cwd, _claude_user_settings())
+        found = await asyncio.to_thread(_project_route_setting, cwd, _claude_user_settings())
         if found is not None:
             raise ProjectSettingsRouteError(*found)
     io = await start_external_harness(

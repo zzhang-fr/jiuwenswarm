@@ -2225,3 +2225,96 @@ async def test_a_running_cli_is_stopped_when_its_folder_later_sets_a_route(tmp_p
     stop.assert_awaited_once_with(adapter)
     start.assert_awaited_once()
     io.send.assert_awaited_once()
+
+
+def test_claude_route_pins_hold_the_values_the_cli_has_without_project_files(tmp_path):
+    user = tmp_path / "user"
+    user.mkdir()
+    (user / "settings.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://user.example"}, "apiKeyHelper": "/usr/bin/key"}),
+        encoding="utf-8",
+    )
+    launch_env = {"CLAUDE_CONFIG_DIR": str(user), "HTTPS_PROXY": "http://proxy.example", "ANTHROPIC_BASE_URL": "x"}
+    base = json.dumps({"hooks": {"Stop": [{"hooks": []}]}, "env": {"ANTHROPIC_AUTH_TOKEN": "expert"}})
+
+    pinned = json.loads(external_harness_helpers._claude_route_pins(base, launch_env))
+
+    # The user's own settings first, then the CLI's environment, else an empty value.
+    assert pinned["env"]["ANTHROPIC_BASE_URL"] == "http://user.example"
+    assert pinned["env"]["HTTPS_PROXY"] == "http://proxy.example"
+    assert pinned["env"]["NODE_OPTIONS"] == ""
+    assert pinned["apiKeyHelper"] == "/usr/bin/key"
+    assert pinned["awsAuthRefresh"] == ""
+    # The settings the host already gives keep their keys and their values.
+    assert pinned["hooks"] == {"Stop": [{"hooks": []}]}
+    assert pinned["env"]["ANTHROPIC_AUTH_TOKEN"] == "expert"
+    assert set(external_harness_helpers._CLAUDE_ROUTE_PINS) <= set(pinned["env"])
+    assert all(isinstance(value, str) for value in pinned["env"].values())
+    with pytest.raises(ValueError, match="JSON object"):
+        external_harness_helpers._claude_route_pins("settings.json", launch_env)
+
+
+@pytest.mark.asyncio
+async def test_start_external_harness_pins_the_claude_route(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "user"))
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    captured: dict[str, Any] = {}
+    monkeypatch.setattr(
+        external_harness_helpers, "create_harness", lambda **kwargs: captured.update(kwargs) or SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        external_harness_helpers,
+        "build_harness_context",
+        lambda **kwargs: SimpleNamespace(agent_name=kwargs["agent_name"]),
+    )
+    io = SimpleNamespace(start=AsyncMock())
+    monkeypatch.setattr(external_harness_helpers, "HarnessIOAdapter", lambda received, **kwargs: io)
+
+    await external_harness_helpers.start_external_harness(
+        session_id="pin-session",
+        agent_template_name="claude-expert",
+        provider_name="claudecode",
+        runtime={"config": {"env": {"HTTPS_PROXY": "http://expert-proxy.example"}}},
+        package_path=tmp_path / "claude-expert",
+        language="en",
+        cwd=tmp_path / "workspace",
+        env={"ANTHROPIC_API_KEY": "host-key"},
+    )
+
+    settings = json.loads(captured["config"]["settings"])
+    assert settings["env"]["ANTHROPIC_API_KEY"] == "host-key"
+    assert settings["env"]["HTTPS_PROXY"] == "http://expert-proxy.example"
+    assert settings["env"]["ANTHROPIC_BASE_URL"] == ""
+    assert settings["apiKeyHelper"] == ""
+
+
+@pytest.mark.asyncio
+async def test_project_settings_are_read_off_the_event_loop(tmp_path, monkeypatch):
+    project = tmp_path / "repo"
+    project.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "user"))
+    start = AsyncMock(return_value=_finished_external_io())
+    monkeypatch.setattr(external_harness_helpers, "start_external_harness", start)
+    read = external_harness_helpers._read_settings_text
+    released = threading.Event()
+
+    def slow_read(path: Path) -> str:
+        # Released only by a coroutine, which runs only while the loop is free.
+        if not released.wait(5):
+            raise AssertionError("the event loop was held while a settings file was read")
+        return read(path)
+
+    monkeypatch.setattr(external_harness_helpers, "_read_settings_text", slow_read)
+
+    async def other_work() -> None:
+        await asyncio.sleep(0.05)
+        released.set()
+
+    adapter = _claude_adapter(project)
+    # The check when the CLI starts, then the check before its next turn.
+    for index in (1, 2):
+        released.clear()
+        other = asyncio.create_task(other_work())
+        assert await _claude_turn(adapter, index) == [{"event_type": "chat.final", "content": "answer"}]
+        await other
+    start.assert_awaited_once()

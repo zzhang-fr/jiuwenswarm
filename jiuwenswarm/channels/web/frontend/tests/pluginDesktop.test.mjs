@@ -12,6 +12,7 @@ test('only the actions the manifest grants are offered', () => {
   assert.deepEqual(grantedActions({}), []);
   assert.deepEqual(grantedActions(LINKS), ['openExternal']);
   assert.deepEqual(grantedActions({ ...LINKS, sessionFiles: true }), ['openExternal', 'openFile']);
+  assert.deepEqual(grantedActions({ commands: true }), ['cancelCommand', 'chooseFolder', 'runCommand']);
 });
 
 test('parses openExternal field by field and refuses anything else', () => {
@@ -26,6 +27,7 @@ test('parses openExternal field by field and refuses anything else', () => {
 });
 
 function harness({ activated = true, grants = LINKS, folders = {}, session } = {}) {
+  let listener = null;
   const calls = [];
   const posted = [];
   const target = {};
@@ -34,6 +36,7 @@ function harness({ activated = true, grants = LINKS, folders = {}, session } = {
     attach: async (...args) => { calls.push(['attach', ...args]); return true; },
     request: async (key, value) => { calls.push(['request', key, value]); return { opened: true }; },
     detach: async key => { calls.push(['detach', key]); return true; },
+    onEvent: callback => { listener = callback; return () => { listener = null; }; },
   };
   const relay = createPluginDesktopRelay(api, {
     target: () => target, post: message => posted.push(message), activated: () => active,
@@ -41,7 +44,7 @@ function harness({ activated = true, grants = LINKS, folders = {}, session } = {
     ...(session === undefined ? {} : { session: () => session }),
   }, 'example-plugin', grants, 'plugin:page:k1');
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
-  return { relay, calls, posted, target, settle, setActive: value => { active = value; } };
+  return { relay, calls, posted, target, settle, setActive: value => { active = value; }, fire: payload => listener?.(payload) };
 }
 
 test('answers ready with the granted actions and relays a request the person started', async () => {
@@ -105,4 +108,26 @@ test('openFile takes only the session the host shows the frame for', async () =>
     assert.equal(unbound.posted.at(-1).error.code, 'SESSION_NOT_BOUND');
     assert.deepEqual(unbound.calls.filter(call => call[0] !== 'attach'), []);
   }
+});
+
+test('commands: the person starts one, cancel needs no input, and only this frame\'s events reach the frame', async () => {
+  const actions = grantedActions({ commands: true });
+  assert.ok(parsePluginDesktopRequest(request(1, 'chooseFolder', {}), actions));
+  assert.ok(parsePluginDesktopRequest(request(2, 'runCommand', { folder: '/w', command: 'echo "a b"' }), actions));
+  assert.equal(parsePluginDesktopRequest(request(3, 'runCommand', { folder: '/w', command: ' ' }), actions), null);
+  assert.equal(parsePluginDesktopRequest(request(4, 'chooseFolder', { folder: '/' }), actions), null);
+  const { relay, calls, posted, target, settle, fire, setActive } = harness({ grants: { commands: true }, activated: false });
+  relay.onMessage({ source: target, data: request(5, 'runCommand', { folder: '/w', command: 'ls' }) });
+  await settle();
+  assert.equal(posted.at(-1).error.code, 'NO_USER_ACTIVATION');
+  relay.onMessage({ source: target, data: request(6, 'cancelCommand', { commandId: 'c1-x' }) });
+  await settle(); await settle();
+  assert.deepEqual(calls.find(call => call[0] === 'request')[2], { action: 'cancelCommand', params: { commandId: 'c1-x' } });
+  setActive(true);
+  fire({ frameKey: 'plugin:page:k1', event: { type: 'command', commandId: 'c1-x', event: 'output', stream: 'stdout', chunk: 'a b\n' } });
+  fire({ frameKey: 'other', event: { type: 'command', commandId: 'c9', event: 'output', stream: 'stdout', chunk: 'secret' } });
+  assert.deepEqual(posted.at(-1), { protocol: PLUGIN_DESKTOP_PROTOCOL, version: 1, type: 'command', commandId: 'c1-x', event: 'output', stream: 'stdout', chunk: 'a b\n' });
+  relay.dispose();
+  fire({ frameKey: 'plugin:page:k1', event: { type: 'command', commandId: 'c1-x', event: 'exited', exitCode: 0, signal: null } });
+  assert.equal(posted.at(-1).event, 'output', 'no event after dispose');
 });

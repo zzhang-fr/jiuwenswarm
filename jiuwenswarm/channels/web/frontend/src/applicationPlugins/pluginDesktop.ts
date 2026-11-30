@@ -16,7 +16,16 @@ export const PLUGIN_DESKTOP_VERSION = 1;
 export interface PluginDesktopGrants {
   externalLinks?: string[];
   sessionFiles?: boolean;
+  commands?: boolean;
 }
+
+/** What the desktop app reports about a command it runs for the frame. */
+export type PluginDesktopEvent =
+  | { type: 'command'; commandId: string; event: 'started'; command: string }
+  | { type: 'command'; commandId: string; event: 'output'; stream: 'stdout' | 'stderr'; chunk: string }
+  | { type: 'command'; commandId: string; event: 'exited'; exitCode: number | null; signal: string | null }
+  | { type: 'command'; commandId: string; event: 'cancelled' }
+  | { type: 'command'; commandId: string; event: 'error'; message: string };
 
 export interface PluginDesktopRequest {
   protocol: typeof PLUGIN_DESKTOP_PROTOCOL;
@@ -31,6 +40,7 @@ export interface PluginDesktopNativeApi {
   attach: (frameKey: string, pluginId: string, grants: PluginDesktopGrants) => Promise<boolean>;
   request: (frameKey: string, request: { action: string; params: Record<string, unknown> }) => Promise<unknown>;
   detach: (frameKey: string) => Promise<boolean>;
+  onEvent?: (callback: (payload: { frameKey: string; event: PluginDesktopEvent }) => void) => () => void;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -74,6 +84,24 @@ const ACTIONS: Record<string, ActionRule> = {
       return { folder, path: p.path, line: p.line, reveal: p.reveal };
     },
   },
+  // Asks the person for a folder through the system dialog; commands run only in a folder chosen this way.
+  chooseFolder: {
+    granted: grants => grants.commands === true,
+    params: p => keysOf(p) === '',
+    personal: true,
+  },
+  // Runs a command the person typed, in a folder the person chose; its output and exit come as `command` messages.
+  runCommand: {
+    granted: grants => grants.commands === true,
+    params: p => keysOf(p) === 'command,folder' && typeof p.folder === 'string' && p.folder.length > 0
+      && p.folder.length <= 4096 && typeof p.command === 'string' && p.command.trim().length > 0 && p.command.length <= 8192,
+    personal: true,
+  },
+  cancelCommand: {
+    granted: grants => grants.commands === true,
+    params: p => keysOf(p) === 'commandId' && typeof p.commandId === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(p.commandId),
+    personal: false,
+  },
 };
 
 /** The actions the grants allow, in a stable order. */
@@ -114,6 +142,9 @@ export function createPluginDesktopRelay(
   let attached = api.attach(frameKey, pluginId, grants);
   const message = (body: Record<string, unknown>) => frame.post({ protocol: PLUGIN_DESKTOP_PROTOCOL, version: PLUGIN_DESKTOP_VERSION, ...body });
   const fail = (id: number, code: string) => message({ type: 'result', id, ok: false, error: { code, message: code } });
+  const offEvent = api.onEvent?.(({ frameKey: key, event }) => {
+    if (key === frameKey && !disposed) message({ ...event });
+  });
 
   return {
     onMessage(event: { source: MessageEventSource | null; data: unknown }) {
@@ -147,6 +178,7 @@ export function createPluginDesktopRelay(
     dispose() {
       if (disposed) return;
       disposed = true;
+      offEvent?.();
       void attached.finally(() => api.detach(frameKey)).catch(() => {});
     },
   };

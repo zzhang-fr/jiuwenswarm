@@ -54,6 +54,7 @@ from jiuwenswarm.common.utils import (
     mask_sensitive,
 )
 from jiuwenswarm.server.runtime import extension_package_manager as equipment
+from jiuwenswarm.server.runtime.agent_adapter.external_harness_mcp_env import confine_stdio_mcp_servers
 from jiuwenswarm.server.runtime.session.session_metadata import (
     get_session_metadata,
     update_session_metadata,
@@ -118,6 +119,8 @@ _CLI_AGENT_LABELS = {
 # The CLI's environment names its session and expert, for a plugin's tool server or hook.
 _SESSION_ID_ENV = "JIUWENSWARM_SESSION_ID"
 _AGENT_TEMPLATE_ENV = "JIUWENSWARM_AGENT_TEMPLATE"
+# The names Claude Code gives its stdio MCP servers for the session and its folder.
+_CLAUDE_SESSION_ENV = ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PROJECT_DIR")
 # Bounds starting the short-lived Codex App Server plus thread/fork, below the
 # web client's 60 s session.fork timeout so the server answers first.
 _CODEX_FORK_TIMEOUT_SECONDS = 45.0
@@ -1216,11 +1219,13 @@ async def start_external_harness(
 
     The CLI's environment names the session (``JIUWENSWARM_SESSION_ID``) and
     its expert (``JIUWENSWARM_AGENT_TEMPLATE``), over ``env`` and the
-    manifest's own ``env``. Claude Code hands its environment to its stdio
-    MCP servers and hook commands, and expands it in MCP headers. Codex hands
-    a stdio MCP server only the variables of ``mcp_env_passthrough``, so both
-    names are added to it. A plugin's stdio tool server or hook can thus tell
-    which session calls it.
+    manifest's own ``env``. Claude Code hands its environment to its hook
+    commands and expands it in MCP headers. Each stdio MCP server of the
+    manifest starts through ``external_harness_mcp_env``, which gives it the
+    variables of its own ``env``, the session's names and a small base, in
+    place of the CLI's whole environment. Codex hands a stdio MCP server only
+    the variables of ``mcp_env_passthrough``, so both names are added to it.
+    A plugin's stdio tool server or hook can thus tell which session calls it.
     """
     config = _merge_host_external_cli_config(provider_name, _runtime_config(runtime))
     if permission_mode is not None and provider_name in _PERMISSION_MODES:
@@ -1284,6 +1289,11 @@ async def start_external_harness(
         ),
         checkpoint=checkpoint,
     )
+    if provider_name == "claudecode":
+        # Claude Code starts a stdio MCP server with its whole environment, which is Swarm's.
+        context = confine_stdio_mcp_servers(
+            context, keep=(*_session_env(session_id, agent_template_name), *_CLAUDE_SESSION_ENV),
+        )
     if rails is not None and rails.has_tools() and provider_name == "claudecode":
         # The tools the rail extensions registered, beside the manifest's MCP servers.
         context = dataclasses.replace(

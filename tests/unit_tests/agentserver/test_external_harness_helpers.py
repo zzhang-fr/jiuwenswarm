@@ -2419,3 +2419,48 @@ async def test_claude_settings_file_is_removed_when_the_start_fails(monkeypatch,
         )
     [path] = written
     assert not path.exists() and not path.parent.exists()
+
+
+@pytest.mark.asyncio
+async def test_claude_settings_file_is_removed_when_the_start_is_cancelled_while_it_is_written(
+    monkeypatch, tmp_path,
+):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "user"))
+    writing, release = threading.Event(), threading.Event()
+    written: list[Path] = []
+    write = external_harness_helpers._write_private_settings
+
+    def slow_write(text: str) -> Path:
+        writing.set()
+        release.wait(5)
+        written.append(write(text))
+        return written[-1]
+
+    monkeypatch.setattr(external_harness_helpers, "_write_private_settings", slow_write)
+    create = AsyncMock()
+    monkeypatch.setattr(external_harness_helpers, "create_harness", create)
+    start = asyncio.create_task(
+        external_harness_helpers.start_external_harness(
+            session_id="cancelled-session",
+            agent_template_name="claude-expert",
+            provider_name="claudecode",
+            runtime={"config": {}},
+            package_path=tmp_path / "claude-expert",
+            language="en",
+            cwd=tmp_path / "workspace",
+            env={},
+        )
+    )
+    assert await asyncio.to_thread(writing.wait, 5)
+    start.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await start
+    # The worker finishes writing after the cancellation; its file is removed then.
+    release.set()
+    for _ in range(100):
+        if written and not written[0].parent.exists():
+            break
+        await asyncio.sleep(0.02)
+    [path] = written
+    assert not path.exists() and not path.parent.exists()
+    create.assert_not_called()

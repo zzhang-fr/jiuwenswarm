@@ -1270,8 +1270,8 @@ async def start_external_harness(
         # The route of the CLI's requests is pinned above a project's .claude
         # files, in a file the CLI is given by its path.
         try:
-            config, settings_file = await asyncio.to_thread(
-                _claude_launch_settings, config, {**env, **_session_env(session_id, agent_template_name)},
+            config, settings_file = await _prepare_claude_settings(
+                config, {**env, **_session_env(session_id, agent_template_name)},
             )
         except (TypeError, ValueError) as exc:
             if rails is not None:
@@ -2758,6 +2758,29 @@ def _remove_private_settings(path: Path | None) -> None:
         path.parent.rmdir()
     except OSError:
         logger.warning("Could not remove the Claude Code settings file %s", path)
+
+
+def _discard_prepared_settings(worker: asyncio.Future[tuple[dict[str, Any], Path]]) -> None:
+    """Remove the settings file of a preparation whose caller was cancelled."""
+    if worker.cancelled() or worker.exception() is not None:
+        return
+    _remove_private_settings(worker.result()[1])
+
+
+async def _prepare_claude_settings(
+    config: Mapping[str, Any], context_env: Mapping[str, str],
+) -> tuple[dict[str, Any], Path]:
+    """Run ``_claude_launch_settings`` in a worker thread.
+
+    A thread cannot be stopped: when the caller is cancelled, the worker
+    still finishes, and the file it wrote is removed then.
+    """
+    worker = asyncio.ensure_future(asyncio.to_thread(_claude_launch_settings, config, context_env))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        worker.add_done_callback(_discard_prepared_settings)
+        raise
 
 
 def _claude_launch_settings(

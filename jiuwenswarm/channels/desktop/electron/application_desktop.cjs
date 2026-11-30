@@ -174,6 +174,9 @@ function createApplicationDesktop({
   const frames = new Map();
   // The folders the person chose for each plugin through the system dialog, for as long as the app runs.
   const chosenFolders = new Map();
+  // The openFile requests still waiting on the person or on the file system, per session. A session Swarm deletes
+  // meanwhile ends each of them: nothing is recorded and nothing opens.
+  const pendingOpens = new Map();
   let commandSequence = 0;
   const handlers = [];
   const alive = window => window && !window.isDestroyed();
@@ -304,6 +307,41 @@ function createApplicationDesktop({
     return response === 0;
   }
 
+  // Opens a session's file once the person allows it. Each await can outlast the frame or the session, so both are
+  // checked again after the person answers, before a consent is kept, and after the last await, before the editor
+  // or the file manager is called.
+  async function openSessionFile(frame, params, pending) {
+    const stillWanted = () => {
+      if (frames.get(frame.key) !== frame) throw new Error('FRAME_NOT_ATTACHED');
+      if (pending.deleted) throw new Error('SESSION_DELETED');
+    };
+    const root = typeof params.folder === 'string' && nodePath.isAbsolute(params.folder)
+      ? await fs.realpath(params.folder).catch(() => null) : null;
+    if (!root) throw new Error('FILE_NOT_IN_SESSION_FOLDER');
+    if (!sessionConsent.has(frame.pluginId, params.sessionId, root)) {
+      const allowed = await confirmSessionFiles(frame, params.title, root);
+      stillWanted();
+      if (!allowed) return { opened: false };
+      sessionConsent.add(frame.pluginId, params.sessionId, root);
+    }
+    const found = await insideFolder(root, params.path);
+    if (!found) throw new Error('FILE_NOT_IN_SESSION_FOLDER');
+    // No await follows until the editor or the file manager is called.
+    stillWanted();
+    if (params.reveal) {
+      shell.showItemInFolder(found.real);
+      return { opened: 'folder' };
+    }
+    // A folder opens in the editor as a file does, without a line.
+    const folder = found.stat.isDirectory();
+    if (!folder && !found.stat.isFile()) throw new Error('NOT_A_FILE');
+    if (folder && params.line !== null) throw new Error('NOT_A_FILE');
+    const editor = EDITORS.find(scheme => app.getApplicationNameForProtocol(`${scheme}://`) !== '');
+    if (!editor) throw new Error('NO_CODE_EDITOR');
+    await shell.openExternal(editorUrl(editor, found.real, params.line));
+    return { opened: editor };
+  }
+
   const actions = {
     // The person picks a folder in the system dialog; it becomes one the plugin's commands may run in.
     async chooseFolder(frame, params) {
@@ -362,30 +400,16 @@ function createApplicationDesktop({
         || typeof params.sessionId !== 'string' || !SESSION_ID.test(params.sessionId)
         || typeof params.title !== 'string' || !params.title || params.title.length > MAX_TITLE
         || /\p{Cc}/u.test(params.title)) throw new Error('SCHEMA_ERROR');
-      const root = typeof params.folder === 'string' && nodePath.isAbsolute(params.folder)
-        ? await fs.realpath(params.folder).catch(() => null) : null;
-      if (!root) throw new Error('FILE_NOT_IN_SESSION_FOLDER');
-      if (!sessionConsent.has(frame.pluginId, params.sessionId, root)) {
-        const allowed = await confirmSessionFiles(frame, params.title, root);
-        // The frame may have gone while the person answered: then nothing is recorded and nothing opens.
-        if (frames.get(frame.key) !== frame) throw new Error('FRAME_NOT_ATTACHED');
-        if (!allowed) return { opened: false };
-        sessionConsent.add(frame.pluginId, params.sessionId, root);
+      const pending = { deleted: false };
+      if (!pendingOpens.has(params.sessionId)) pendingOpens.set(params.sessionId, new Set());
+      pendingOpens.get(params.sessionId).add(pending);
+      try {
+        return await openSessionFile(frame, params, pending);
+      } finally {
+        const waiting = pendingOpens.get(params.sessionId);
+        waiting.delete(pending);
+        if (waiting.size === 0) pendingOpens.delete(params.sessionId);
       }
-      const found = await insideFolder(root, params.path);
-      if (!found) throw new Error('FILE_NOT_IN_SESSION_FOLDER');
-      if (params.reveal) {
-        shell.showItemInFolder(found.real);
-        return { opened: 'folder' };
-      }
-      // A folder opens in the editor as a file does, without a line.
-      const folder = found.stat.isDirectory();
-      if (!folder && !found.stat.isFile()) throw new Error('NOT_A_FILE');
-      if (folder && params.line !== null) throw new Error('NOT_A_FILE');
-      const editor = EDITORS.find(scheme => app.getApplicationNameForProtocol(`${scheme}://`) !== '');
-      if (!editor) throw new Error('NO_CODE_EDITOR');
-      await shell.openExternal(editorUrl(editor, found.real, params.line));
-      return { opened: editor };
     },
     async openExternal(frame, params) {
       if (frame.links === null) throw new Error('ACTION_NOT_DECLARED');
@@ -440,9 +464,10 @@ function createApplicationDesktop({
     return actions[request.action](frame, request.params);
   });
   register('detach', frameKey => forget(frameKey));
-  // The renderer reports a session Swarm deleted; no plugin keeps a consent for it.
+  // The renderer reports a session Swarm deleted; no plugin keeps a consent for it, and its waiting opens end.
   register('forget-session', sessionId => {
     if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) throw new Error('Invalid session');
+    for (const pending of pendingOpens.get(sessionId) ?? []) pending.deleted = true;
     sessionConsent.forgetSession(sessionId);
     return true;
   });

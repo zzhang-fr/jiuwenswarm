@@ -349,6 +349,68 @@ test('a frame that detaches during the session consent records nothing and opens
   assert.equal(revealed.length, 0);
 });
 
+test('a session deleted while the person answers records nothing and opens nothing; another session goes on', async () => {
+  const { folder } = sessionFolder();
+  const answers = [];
+  const { call, opened, revealed, sessionConsent } = fixture({
+    messageBox: () => new Promise(resolve => { answers.push(resolve); }),
+  });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  const deleted = call('request', 'f1', file(folder, 'src/calc.py', 3));
+  const other = call('request', 'f1', file(folder, 'src/calc.py', null, true, 's-2'));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(answers.length, 2);
+  assert.equal(await call('forget-session', 's-1'), true);
+  for (const answer of answers) answer({ response: 0 });
+  await assert.rejects(deleted, /SESSION_DELETED/);
+  assert.deepEqual(await other, { opened: 'folder' });
+  assert.deepEqual([...sessionConsent.kept], [['example-plugin s-2', folder]]);
+  assert.equal(opened.length, 0);
+  assert.deepEqual(revealed, [path.join(folder, 'src', 'calc.py')]);
+});
+
+test('a frame that detaches or a session deleted after the consent, before the open, opens nothing', async () => {
+  const { folder } = sessionFolder();
+  for (const [leave, error] of [[call => call('detach', 'f1'), /FRAME_NOT_ATTACHED/],
+    [call => call('forget-session', 's-1'), /SESSION_DELETED/]]) {
+    for (const reveal of [false, true]) {
+      // The consent is kept after the person's answer is checked; the frame or the session goes while the path is
+      // resolved, the last await before the open.
+      const sessionConsent = memoryConsent();
+      const keep = sessionConsent.add;
+      let calls;
+      sessionConsent.add = (...args) => { keep(...args); leave(calls); };
+      const { call, opened, revealed } = fixture({ answer: 0, sessionConsent });
+      calls = call;
+      await call('attach', 'f1', 'example-plugin', FILES);
+      await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py', null, reveal)), error);
+      assert.equal(opened.length, 0);
+      assert.equal(revealed.length, 0);
+    }
+  }
+});
+
+test('with a kept consent, a frame that detaches or a session deleted while the path is resolved opens nothing', async () => {
+  const { folder } = sessionFolder();
+  for (const [leave, error] of [[call => call('detach', 'f1'), /FRAME_NOT_ATTACHED/],
+    [call => call('forget-session', 's-1'), /SESSION_DELETED/]]) {
+    for (const reveal of [false, true]) {
+      const sessionConsent = memoryConsent();
+      sessionConsent.add('example-plugin', 's-1', folder);
+      const { call, opened, revealed, asked } = fixture({ answer: 0, sessionConsent });
+      // A consent that the deletion forgets would ask again; keep it so the remembered branch is the one taken.
+      sessionConsent.forgetSession = () => {};
+      await call('attach', 'f1', 'example-plugin', FILES);
+      const request = call('request', 'f1', file(folder, 'src/calc.py', null, reveal));
+      leave(call);
+      await assert.rejects(request, error);
+      assert.equal(asked.length, 0, 'the kept consent is used');
+      assert.equal(opened.length, 0);
+      assert.equal(revealed.length, 0);
+    }
+  }
+});
+
 test('the desktop keeps session consents in its own file; an unreadable file asks again', async () => {
   const { createSessionConsent } = desktop;
   assert.equal(typeof createSessionConsent, 'function');

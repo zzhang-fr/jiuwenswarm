@@ -1,5 +1,7 @@
+const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 const nodePath = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { parseOriginPattern } = require('./application_pages.cjs');
 
 const CHANNEL = 'desktop:plugin:';
@@ -7,6 +9,10 @@ const MAX_FRAMES = 16;
 const FRAME_KEY = /^[A-Za-z0-9_.:-]{1,200}$/;
 const PLUGIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 const MAX_URL = 4096;
+const MAX_PATH = 4096;
+// Code editors whose address opens a file at a line, in order of preference. A file is never handed to openPath,
+// which could run it.
+const EDITORS = ['cursor', 'vscode', 'zed'];
 
 /**
  * The https origins a plugin declares for the system browser: `https://host` or `https://host:port`. Only for one of
@@ -32,6 +38,26 @@ function declared(url, patterns) {
   const port = url.port || '443';
   return patterns.some(pattern => pattern.hostname === url.hostname.toLowerCase()
     && (pattern.port === null || pattern.port === port));
+}
+
+/** The address that opens a file in an editor at a line: `<editor>://file/<path>[:<line>]`. */
+function editorUrl(editor, filePath, line, windows = process.platform === 'win32') {
+  return `${editor}://file${pathToFileURL(filePath, { windows }).pathname}${line ? `:${line}` : ''}`;
+}
+
+/** A path inside a folder, both resolved through links; null when the target is outside it or missing. */
+async function insideFolder(folder, target) {
+  if (typeof folder !== 'string' || !nodePath.isAbsolute(folder) || typeof target !== 'string'
+    || !target || target.length > MAX_PATH || target.includes('\0')) return null;
+  try {
+    const root = await fs.realpath(folder);
+    const real = await fs.realpath(nodePath.resolve(root, target));
+    const relative = nodePath.relative(root, real);
+    if (relative === '..' || relative.startsWith(`..${nodePath.sep}`) || nodePath.isAbsolute(relative)) return null;
+    return { root, real, stat: await fs.stat(real) };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -71,7 +97,7 @@ const NO_TRUST = { has: () => false, add: () => {} };
  * the plugin's manifest declares. This module checks each request again, asks the person where the action needs
  * it, and acts on it with the desktop's own services.
  */
-function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow, linkTrust = NO_TRUST }) {
+function createApplicationDesktop({ ipcMain, shell, dialog, app, getMainWindow, linkTrust = NO_TRUST }) {
   const frames = new Map();
   const handlers = [];
   const alive = window => window && !window.isDestroyed();
@@ -98,6 +124,24 @@ function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow, linkT
   }
 
   const actions = {
+    // The renderer names the session's folder, which it reads from Swarm's own session record.
+    async openFile(frame, params) {
+      if (!frame.sessionFiles) throw new Error('ACTION_NOT_DECLARED');
+      const keys = Object.keys(params).sort().join(',');
+      if (keys !== 'folder,line,path,reveal' || typeof params.reveal !== 'boolean'
+        || !(params.line === null || (Number.isSafeInteger(params.line) && params.line > 0))) throw new Error('SCHEMA_ERROR');
+      const found = await insideFolder(params.folder, params.path);
+      if (!found) throw new Error('FILE_NOT_IN_SESSION_FOLDER');
+      if (params.reveal) {
+        shell.showItemInFolder(found.real);
+        return { opened: 'folder' };
+      }
+      if (!found.stat.isFile()) throw new Error('NOT_A_FILE');
+      const editor = EDITORS.find(scheme => app.getApplicationNameForProtocol(`${scheme}://`) !== '');
+      if (!editor) throw new Error('NO_CODE_EDITOR');
+      await shell.openExternal(editorUrl(editor, found.real, params.line));
+      return { opened: editor };
+    },
     async openExternal(frame, params) {
       if (frame.links === null) throw new Error('ACTION_NOT_DECLARED');
       const keys = Object.keys(params).sort().join(',');
@@ -134,7 +178,8 @@ function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow, linkT
     if (grants.externalLinks !== undefined && links === null) throw new Error('Invalid application desktop grant');
     frames.delete(frameKey);
     if (frames.size >= MAX_FRAMES) throw new Error('TOO_MANY_FRAMES');
-    frames.set(frameKey, { key: frameKey, pluginId, links });
+    if (grants.sessionFiles !== undefined && typeof grants.sessionFiles !== 'boolean') throw new Error('Invalid application desktop grant');
+    frames.set(frameKey, { key: frameKey, pluginId, links, sessionFiles: grants.sessionFiles === true });
     return true;
   });
   register('request', async (frameKey, request) => {
@@ -155,4 +200,6 @@ function createApplicationDesktop({ ipcMain, shell, dialog, getMainWindow, linkT
   };
 }
 
-module.exports = { createApplicationDesktop, createLinkTrust, externalUrl, linkPatterns };
+module.exports = {
+  createApplicationDesktop, createLinkTrust, editorUrl, externalUrl, insideFolder, linkPatterns,
+};

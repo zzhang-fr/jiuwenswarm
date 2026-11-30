@@ -8,6 +8,7 @@ import type {
 } from './types';
 import { createPluginPagesRelay, intersectRects, type PluginPageRect } from './pluginPages';
 import { createPluginDesktopRelay, type PluginDesktopGrants } from './pluginDesktop';
+import { webRequest } from '../services/webClient';
 import './applicationPlugins.css';
 
 type BundledPluginModule = {
@@ -136,6 +137,7 @@ function usePluginPages(frame: RefObject<HTMLIFrameElement | null>, contribution
 function usePluginDesktop(frame: RefObject<HTMLIFrameElement | null>, contribution: ApplicationPluginContribution) {
   const grantsKey = JSON.stringify({
     externalLinks: contribution.external_links ?? [],
+    sessionFiles: contribution.session_files === true,
   });
   useEffect(() => {
     const api = window.jiuwenDesktop?.pluginDesktop;
@@ -143,12 +145,20 @@ function usePluginDesktop(frame: RefObject<HTMLIFrameElement | null>, contributi
     const parsed = JSON.parse(grantsKey) as Required<PluginDesktopGrants>;
     const grants: PluginDesktopGrants = {};
     if (parsed.externalLinks.length) grants.externalLinks = parsed.externalLinks;
+    if (parsed.sessionFiles) grants.sessionFiles = true;
     if (!api || !element || !Object.keys(grants).length) return undefined;
     const frameKey = `${contribution.plugin_id}:${contribution.id}:${Math.random().toString(36).slice(2, 10)}`;
     const relay = createPluginDesktopRelay(api, {
       target: () => element.contentWindow,
       post: (message) => element.contentWindow?.postMessage(message, '*'),
       activated: () => navigator.userActivation?.isActive === true,
+      // The outlet draws a plugin page as a section of its own, shown for no session, so it binds no session and
+      // the relay refuses `openFile` (SESSION_NOT_BOUND). A host view that shows a frame for a session passes it
+      // as `session`.
+      sessionFolder: async (sessionId) => {
+        const meta = await webRequest<{ project_dir?: unknown }>('session.get_metadata', { session_id: sessionId });
+        return typeof meta?.project_dir === 'string' && meta.project_dir.trim() ? meta.project_dir.trim() : null;
+      },
     }, contribution.plugin_id, grants, frameKey);
     const onMessage = (event: MessageEvent) => relay.onMessage(event);
     window.addEventListener('message', onMessage);

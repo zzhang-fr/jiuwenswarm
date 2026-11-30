@@ -11,6 +11,7 @@ const LINKS = { externalLinks: ['https://sign-in.example.com'] };
 test('only the actions the manifest grants are offered', () => {
   assert.deepEqual(grantedActions({}), []);
   assert.deepEqual(grantedActions(LINKS), ['openExternal']);
+  assert.deepEqual(grantedActions({ ...LINKS, sessionFiles: true }), ['openExternal', 'openFile']);
 });
 
 test('parses openExternal field by field and refuses anything else', () => {
@@ -24,7 +25,7 @@ test('parses openExternal field by field and refuses anything else', () => {
   assert.equal(parsePluginDesktopRequest({ ...request(6, 'openExternal', { url: 'https://a/' }), extra: 1 }), null);
 });
 
-function harness({ activated = true } = {}) {
+function harness({ activated = true, grants = LINKS, folders = {}, session } = {}) {
   const calls = [];
   const posted = [];
   const target = {};
@@ -36,7 +37,9 @@ function harness({ activated = true } = {}) {
   };
   const relay = createPluginDesktopRelay(api, {
     target: () => target, post: message => posted.push(message), activated: () => active,
-  }, 'example-plugin', LINKS, 'plugin:page:k1');
+    sessionFolder: async id => { calls.push(['folder', id]); return folders[id] ?? null; },
+    ...(session === undefined ? {} : { session: () => session }),
+  }, 'example-plugin', grants, 'plugin:page:k1');
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
   return { relay, calls, posted, target, settle, setActive: value => { active = value; } };
 }
@@ -70,4 +73,36 @@ test('refuses a request from another source, or malformed', async () => {
   await settle();
   assert.equal(posted.at(-1).error.code, 'SCHEMA_ERROR');
   assert.equal(calls.filter(call => call[0] === 'request').length, 0);
+});
+
+test('openFile names the session, and the relay hands the desktop app the session folder from Swarm', async () => {
+  const actions = grantedActions({ sessionFiles: true });
+  assert.ok(parsePluginDesktopRequest(request(1, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 4, reveal: false }), actions));
+  assert.equal(parsePluginDesktopRequest(request(2, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 0, reveal: false }), actions), null);
+  assert.equal(parsePluginDesktopRequest(request(3, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 1, reveal: false, folder: '/' }), actions), null);
+  assert.equal(parsePluginDesktopRequest(request(4, 'openFile', { sessionId: 's 1', path: 'calc.py', line: null, reveal: true }), actions), null);
+  const { relay, calls, posted, target, settle } = harness({ grants: { sessionFiles: true }, folders: { 's-1': '/work/project' }, session: 's-1' });
+  relay.onMessage({ source: target, data: request(5, 'openFile', { sessionId: 's-1', path: 'calc.py', line: 4, reveal: false }) });
+  await settle(); await settle();
+  assert.deepEqual(calls.find(call => call[0] === 'request')[2],
+    { action: 'openFile', params: { folder: '/work/project', path: 'calc.py', line: 4, reveal: false } });
+  const empty = harness({ grants: { sessionFiles: true }, session: 's-3' });
+  empty.relay.onMessage({ source: empty.target, data: request(6, 'openFile', { sessionId: 's-3', path: 'calc.py', line: null, reveal: false }) });
+  await empty.settle(); await empty.settle();
+  assert.equal(empty.posted.at(-1).error.code, 'NO_SESSION_FOLDER');
+});
+
+test('openFile takes only the session the host shows the frame for', async () => {
+  const other = harness({ grants: { sessionFiles: true }, folders: { 's-1': '/work/a', 's-2': '/work/b' }, session: 's-1' });
+  other.relay.onMessage({ source: other.target, data: request(7, 'openFile', { sessionId: 's-2', path: 'calc.py', line: null, reveal: false }) });
+  await other.settle(); await other.settle();
+  assert.equal(other.posted.at(-1).error.code, 'SESSION_NOT_BOUND');
+  assert.deepEqual(other.calls.filter(call => call[0] !== 'attach'), [], 'neither the folder nor the desktop is asked');
+  for (const session of [undefined, null]) {
+    const unbound = harness({ grants: { sessionFiles: true }, folders: { 's-1': '/work/a' }, session });
+    unbound.relay.onMessage({ source: unbound.target, data: request(8, 'openFile', { sessionId: 's-1', path: 'calc.py', line: null, reveal: false }) });
+    await unbound.settle(); await unbound.settle();
+    assert.equal(unbound.posted.at(-1).error.code, 'SESSION_NOT_BOUND');
+    assert.deepEqual(unbound.calls.filter(call => call[0] !== 'attach'), []);
+  }
 });

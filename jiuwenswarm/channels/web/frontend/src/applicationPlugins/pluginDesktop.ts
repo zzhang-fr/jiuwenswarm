@@ -15,6 +15,7 @@ export const PLUGIN_DESKTOP_VERSION = 1;
 /** What the plugin's manifest grants, as the renderer passes it to the desktop app. */
 export interface PluginDesktopGrants {
   externalLinks?: string[];
+  sessionFiles?: boolean;
 }
 
 export interface PluginDesktopRequest {
@@ -43,6 +44,8 @@ interface ActionRule {
   params: (params: Record<string, unknown>) => boolean;
   /** Whether the person's own input must have started the request. */
   personal: boolean;
+  /** The params the desktop app receives, made from the frame's; the frame's own params when absent. */
+  prepare?: (params: Record<string, unknown>, frame: PluginDesktopFrame) => Promise<Record<string, unknown>>;
 }
 
 const ACTIONS: Record<string, ActionRule> = {
@@ -51,6 +54,25 @@ const ACTIONS: Record<string, ActionRule> = {
     granted: grants => Boolean(grants.externalLinks?.length),
     params: p => keysOf(p) === 'url' && typeof p.url === 'string' && p.url.length <= 4096 && /^https:\/\//i.test(p.url),
     personal: false,
+  },
+  // Opens a file of a session's folder in the person's code editor at a line, or shows it in the file manager. The
+  // session is the one the host shows the frame for, never one the plugin picks: a request that names another
+  // session, or comes from a frame shown for no session, is refused. The folder is the session's own (`project_dir`
+  // of Swarm's session record), never one the plugin names.
+  openFile: {
+    granted: grants => grants.sessionFiles === true,
+    params: p => keysOf(p) === 'line,path,reveal,sessionId'
+      && typeof p.sessionId === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(p.sessionId)
+      && typeof p.path === 'string' && p.path.length > 0 && p.path.length <= 4096
+      && (p.line === null || (Number.isSafeInteger(p.line) && (p.line as number) > 0)) && typeof p.reveal === 'boolean',
+    personal: true,
+    async prepare(p, frame) {
+      const bound = frame.session ? frame.session() : null;
+      if (!bound || bound !== p.sessionId) throw new Error('SESSION_NOT_BOUND');
+      const folder = frame.sessionFolder ? await frame.sessionFolder(p.sessionId as string) : null;
+      if (!folder) throw new Error('NO_SESSION_FOLDER');
+      return { folder, path: p.path, line: p.line, reveal: p.reveal };
+    },
   },
 };
 
@@ -74,6 +96,13 @@ export interface PluginDesktopFrame {
   post: (message: unknown) => void;
   /** Whether the person's input is active now (navigator.userActivation.isActive). */
   activated: () => boolean;
+  /**
+   * The session the host shows this frame for; null or absent when the frame is shown for no session. `openFile`
+   * takes only this session.
+   */
+  session?: () => string | null;
+  /** The folder of a session, from Swarm's own session record; null when it has none. */
+  sessionFolder?: (sessionId: string) => Promise<string | null>;
 }
 
 /** Relays one plugin frame's desktop requests for as long as the frame is drawn; `dispose` forgets the frame. */
@@ -106,7 +135,11 @@ export function createPluginDesktopRelay(
         fail(request.id, 'NO_USER_ACTIVATION');
         return;
       }
-      attached.then(() => api.request(frameKey, { action: request.action, params: request.params })).then(
+      const rule = ACTIONS[request.action];
+      attached
+        .then(() => (rule.prepare ? rule.prepare(request.params, frame) : request.params))
+        .then(params => api.request(frameKey, { action: request.action, params }))
+        .then(
         value => message({ type: 'result', id: request.id, ok: true, value }),
         error => fail(request.id, String(error instanceof Error ? error.message : error).replace(/^.*Error: /, '').slice(0, 80)),
       );

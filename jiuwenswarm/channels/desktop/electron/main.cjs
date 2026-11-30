@@ -16,7 +16,7 @@ const { registerDisplayMediaHandler } = require('./display_media_picker.cjs');
 const { registerMediaDevicePermissions } = require('./media_device_permissions.cjs');
 const { createApplicationPresentation } = require('./application_presentation.cjs');
 const { createApplicationPages } = require('./application_pages.cjs');
-const { createApplicationDesktop, createLinkTrust } = require('./application_desktop.cjs');
+const { createApplicationDesktop, createLinkTrust, createSessionConsent } = require('./application_desktop.cjs');
 const { SHARED_BROWSER_PARTITION, panelIdentity, hasLiveLease, evictionCandidates, createTargetHandler } = require('./browser_panels.cjs');
 const { createBrowserDownloadService } = require('./browser_downloads.cjs');
 const { createDownloadBubbleController } = require('./browser_download_bubble.cjs');
@@ -3290,6 +3290,7 @@ async function createMainWindow() {
   applicationDesktop = createApplicationDesktop({
     ipcMain, shell, dialog, app, getMainWindow: () => mainWindow,
     linkTrust: createLinkTrust(path.join(app.getPath('userData'), 'application-plugin-links.json')),
+    sessionConsent: createSessionConsent(path.join(app.getPath('userData'), 'application-plugin-sessions.json')),
   });
   mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
     if (isMainFrame && !isInPlace) {

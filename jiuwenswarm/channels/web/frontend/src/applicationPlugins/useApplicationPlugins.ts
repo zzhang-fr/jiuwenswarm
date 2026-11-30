@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 
 import { fetchApplicationPlugins } from './manifest';
+import { forgetDeletedSessions } from './pluginDesktop';
+import { webClient } from '../services/webClient';
 import type { ApplicationPluginContribution } from './types';
 
 export interface ApplicationPluginsState {
@@ -54,6 +56,12 @@ export function useApplicationPlugins(isGatewayConnected: boolean): ApplicationP
       });
     return () => controller.abort();
   }, [isGatewayConnected]);
+
+  // In the desktop app, a deleted session's file consents go with it (pluginDesktop.ts).
+  useEffect(() => forgetDeletedSessions(
+    (event, handler) => webClient.on(event, handler),
+    window.jiuwenDesktop?.pluginDesktop,
+  ), []);
 
   return { plugins, loading, error, refresh };
 }

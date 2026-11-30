@@ -16,8 +16,20 @@ function memoryTrust() {
   return { kept, has: (plugin, origin) => kept.has(`${plugin} ${origin}`), add: (plugin, origin) => kept.add(`${plugin} ${origin}`) };
 }
 
+/** A session consent store in memory, shaped as the desktop's file-backed one. */
+function memoryConsent() {
+  const kept = new Map();
+  return {
+    kept,
+    has: (plugin, session, folder) => kept.get(`${plugin} ${session}`) === folder,
+    add: (plugin, session, folder) => { kept.set(`${plugin} ${session}`, folder); },
+    forgetSession: session => { for (const key of [...kept.keys()]) if (key.endsWith(` ${session}`)) kept.delete(key); },
+  };
+}
+
 function fixture({
   answer = 1, checked = false, editors = ['vscode'], pick = null, linkTrust = memoryTrust(), messageBox = null,
+  sessionConsent = memoryConsent(),
 } = {}) {
   const spawned = [];
   const spawn = (...args) => { spawned.push(args); return childProcess.spawn(...args); };
@@ -46,11 +58,14 @@ function fixture({
     },
     getMainWindow: () => owner,
     linkTrust,
+    sessionConsent,
     spawn,
   });
   const trusted = { sender: owner.webContents, senderFrame: owner.webContents.mainFrame };
   const call = (name, ...args) => handlers.get(`desktop:plugin:${name}`)(trusted, ...args);
-  return { handlers, call, owner, opened, asked, revealed, folders, sent, dialogs, controller, linkTrust, spawned };
+  return {
+    handlers, call, owner, opened, asked, revealed, folders, sent, dialogs, controller, linkTrust, sessionConsent, spawned,
+  };
 }
 
 const LINKS = { externalLinks: ['https://sign-in.example.com'] };
@@ -188,7 +203,9 @@ function sessionFolder() {
 }
 
 const FILES = { sessionFiles: true };
-const file = (folder, p, line = null, reveal = false) => ({ action: 'openFile', params: { folder, path: p, line, reveal } });
+const file = (folder, p, line = null, reveal = false, sessionId = 's-1') => ({
+  action: 'openFile', params: { sessionId, title: 'Fix the parser', folder, path: p, line, reveal },
+});
 
 test('an editor address opens a file at a line', () => {
   assert.equal(editorUrl('vscode', '/home/me/p/calc.py', 12, false), 'vscode://file/home/me/p/calc.py:12');
@@ -208,7 +225,7 @@ test('only a path inside the folder, links resolved, is found', async () => {
 
 test('a file of the session folder opens in the code editor at its line, or shows in the file manager', async () => {
   const { folder } = sessionFolder();
-  const { call, opened, revealed } = fixture({ editors: ['zed', 'vscode'] });
+  const { call, opened, revealed } = fixture({ answer: 0, editors: ['zed', 'vscode'] });
   await call('attach', 'f1', 'example-plugin', FILES);
   assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', 3)), { opened: 'vscode' });
   assert.deepEqual(opened, [`vscode://file${path.join(folder, 'src', 'calc.py')}:3`]);
@@ -218,7 +235,7 @@ test('a file of the session folder opens in the code editor at its line, or show
 
 test('a folder of the session opens in the code editor as a file does, and nothing goes to openPath', async () => {
   const { folder } = sessionFolder();
-  const { call, opened, revealed, folders } = fixture({ editors: ['zed', 'vscode'] });
+  const { call, opened, revealed, folders } = fixture({ answer: 0, editors: ['zed', 'vscode'] });
   await call('attach', 'f1', 'example-plugin', FILES);
   assert.deepEqual(await call('request', 'f1', file(folder, 'src')), { opened: 'vscode' });
   assert.deepEqual(await call('request', 'f1', file(folder, '.')), { opened: 'vscode' });
@@ -227,7 +244,7 @@ test('a folder of the session opens in the code editor as a file does, and nothi
   assert.deepEqual(await call('request', 'f1', file(folder, 'src', null, true)), { opened: 'folder' });
   assert.deepEqual(revealed, [path.join(folder, 'src')]);
   assert.equal(folders.length, 0);
-  const none = fixture({ editors: [] });
+  const none = fixture({ answer: 0, editors: [] });
   await none.call('attach', 'f1', 'example-plugin', FILES);
   await assert.rejects(none.call('request', 'f1', file(folder, 'src')), /NO_CODE_EDITOR/);
   assert.equal(none.folders.length, 0);
@@ -235,18 +252,213 @@ test('a folder of the session opens in the code editor as a file does, and nothi
 
 test('a file outside the folder, no editor or an undeclared grant is refused', async () => {
   const { folder } = sessionFolder();
-  const { call, opened, folders } = fixture({ editors: [] });
+  const { call, opened, folders } = fixture({ answer: 0, editors: [] });
   await call('attach', 'f1', 'example-plugin', FILES);
   await assert.rejects(call('request', 'f1', file(folder, '../notes.txt')), /FILE_NOT_IN_SESSION_FOLDER/);
   await assert.rejects(call('request', 'f1', file(folder, '..')), /FILE_NOT_IN_SESSION_FOLDER/);
   await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py')), /NO_CODE_EDITOR/);
   await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py', 0)), /SCHEMA_ERROR/);
   await assert.rejects(call('request', 'f1', { action: 'openFile', params: { folder, path: 'src/calc.py', line: 1 } }), /SCHEMA_ERROR/);
+  const params = file(folder, 'src/calc.py').params;
+  for (const changed of [{ title: '' }, { title: 'a\nb' }, { title: 'x'.repeat(201) }, { title: 7 }, { sessionId: 's 1' }]) {
+    await assert.rejects(call('request', 'f1', { action: 'openFile', params: { ...params, ...changed } }), /SCHEMA_ERROR/);
+  }
+  await assert.rejects(call('request', 'f1', file('relative/folder', 'src/calc.py')), /FILE_NOT_IN_SESSION_FOLDER/);
   await call('attach', 'f2', 'example-plugin', LINKS);
   await assert.rejects(call('request', 'f2', file(folder, 'src/calc.py')), /ACTION_NOT_DECLARED/);
   assert.throws(() => call('attach', 'f3', 'example-plugin', { sessionFiles: 'yes' }), /grant/);
   assert.equal(opened.length, 0);
   assert.equal(folders.length, 0);
+});
+
+test('the first open of a session asks the person; Allow opens and is kept for the plugin, session and folder', async () => {
+  const { folder } = sessionFolder();
+  const { call, opened, revealed, asked, sessionConsent } = fixture({ answer: 0 });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', 3)), { opened: 'vscode' });
+  assert.equal(asked.length, 1);
+  const [dialog] = asked;
+  assert.deepEqual(dialog.buttons, ['Allow', 'Cancel']);
+  assert.equal(dialog.defaultId, 1);
+  assert.equal(dialog.cancelId, 1);
+  assert.equal(dialog.noLink, true);
+  assert.equal(dialog.checkboxLabel, undefined, 'no checkbox');
+  assert.match(dialog.message, /example-plugin/);
+  assert.match(dialog.detail, /^Fix the parser\n/);
+  assert.ok(dialog.detail.includes(`In the folder ${folder}\n`));
+  assert.match(dialog.detail, /You will not be asked again for this session\.$/);
+  assert.deepEqual([...sessionConsent.kept], [['example-plugin s-1', folder]]);
+  // The same consent covers a file at a line, a folder in the editor and either in the file manager.
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', 9)), { opened: 'vscode' });
+  assert.deepEqual(await call('request', 'f1', file(folder, '.')), { opened: 'vscode' });
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', null, true)), { opened: 'folder' });
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src', null, true)), { opened: 'folder' });
+  assert.equal(asked.length, 1, 'asked once for the session');
+  assert.equal(opened.length, 3);
+  assert.deepEqual(revealed, [path.join(folder, 'src', 'calc.py'), path.join(folder, 'src')]);
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', null, false, 's-2')), { opened: 'vscode' });
+  assert.equal(asked.length, 2, 'another session is asked');
+  await call('attach', 'f2', 'other-plugin', FILES);
+  assert.deepEqual(await call('request', 'f2', file(folder, 'src/calc.py')), { opened: 'vscode' });
+  assert.equal(asked.length, 3, 'another plugin is asked');
+});
+
+test('a consent kept from an earlier run opens at once; a request for the session in another folder asks again', async () => {
+  const first = sessionFolder();
+  const second = sessionFolder();
+  const sessionConsent = memoryConsent();
+  sessionConsent.add('example-plugin', 's-1', first.folder);
+  const { call, opened, asked } = fixture({ answer: 0, sessionConsent });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  assert.deepEqual(await call('request', 'f1', file(first.folder, 'src/calc.py')), { opened: 'vscode' });
+  assert.equal(asked.length, 0);
+  assert.deepEqual(await call('request', 'f1', file(second.folder, 'src/calc.py')), { opened: 'vscode' });
+  assert.equal(asked.length, 1);
+  assert.ok(asked[0].detail.includes(second.folder));
+  assert.deepEqual([...sessionConsent.kept], [['example-plugin s-1', second.folder]], 'Allow replaces the folder');
+  assert.deepEqual(await call('request', 'f1', file(first.folder, 'src/calc.py')), { opened: 'vscode' });
+  assert.equal(asked.length, 2, 'the first folder is asked again');
+  assert.equal(opened.length, 3);
+});
+
+test('Cancel keeps nothing and opens nothing; the next click asks again', async () => {
+  const { folder } = sessionFolder();
+  const { call, opened, revealed, asked, sessionConsent } = fixture({ answer: 1 });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', 3)), { opened: false });
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', null, true)), { opened: false });
+  assert.equal(asked.length, 2);
+  assert.equal(sessionConsent.kept.size, 0);
+  assert.equal(opened.length, 0);
+  assert.equal(revealed.length, 0);
+});
+
+test('a frame that detaches during the session consent records nothing and opens nothing', async () => {
+  const { folder } = sessionFolder();
+  let answer;
+  const waiting = new Promise(resolve => { answer = resolve; });
+  const { call, opened, revealed, sessionConsent } = fixture({ messageBox: () => waiting });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  const request = call('request', 'f1', file(folder, 'src/calc.py', null, true));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  await call('detach', 'f1');
+  answer({ response: 0 });
+  await assert.rejects(request, /FRAME_NOT_ATTACHED/);
+  assert.equal(sessionConsent.kept.size, 0);
+  assert.equal(opened.length, 0);
+  assert.equal(revealed.length, 0);
+});
+
+test('a session deleted while the person answers records nothing and opens nothing; another session goes on', async () => {
+  const { folder } = sessionFolder();
+  const answers = [];
+  const { call, opened, revealed, sessionConsent } = fixture({
+    messageBox: () => new Promise(resolve => { answers.push(resolve); }),
+  });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  const deleted = call('request', 'f1', file(folder, 'src/calc.py', 3));
+  const other = call('request', 'f1', file(folder, 'src/calc.py', null, true, 's-2'));
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(answers.length, 2);
+  assert.equal(await call('forget-session', 's-1'), true);
+  for (const answer of answers) answer({ response: 0 });
+  await assert.rejects(deleted, /SESSION_DELETED/);
+  assert.deepEqual(await other, { opened: 'folder' });
+  assert.deepEqual([...sessionConsent.kept], [['example-plugin s-2', folder]]);
+  assert.equal(opened.length, 0);
+  assert.deepEqual(revealed, [path.join(folder, 'src', 'calc.py')]);
+});
+
+test('a frame that detaches or a session deleted after the consent, before the open, opens nothing', async () => {
+  const { folder } = sessionFolder();
+  for (const [leave, error] of [[call => call('detach', 'f1'), /FRAME_NOT_ATTACHED/],
+    [call => call('forget-session', 's-1'), /SESSION_DELETED/]]) {
+    for (const reveal of [false, true]) {
+      // The consent is kept after the person's answer is checked; the frame or the session goes while the path is
+      // resolved, the last await before the open.
+      const sessionConsent = memoryConsent();
+      const keep = sessionConsent.add;
+      let calls;
+      sessionConsent.add = (...args) => { keep(...args); leave(calls); };
+      const { call, opened, revealed } = fixture({ answer: 0, sessionConsent });
+      calls = call;
+      await call('attach', 'f1', 'example-plugin', FILES);
+      await assert.rejects(call('request', 'f1', file(folder, 'src/calc.py', null, reveal)), error);
+      assert.equal(opened.length, 0);
+      assert.equal(revealed.length, 0);
+    }
+  }
+});
+
+test('with a kept consent, a frame that detaches or a session deleted while the path is resolved opens nothing', async () => {
+  const { folder } = sessionFolder();
+  for (const [leave, error] of [[call => call('detach', 'f1'), /FRAME_NOT_ATTACHED/],
+    [call => call('forget-session', 's-1'), /SESSION_DELETED/]]) {
+    for (const reveal of [false, true]) {
+      const sessionConsent = memoryConsent();
+      sessionConsent.add('example-plugin', 's-1', folder);
+      const { call, opened, revealed, asked } = fixture({ answer: 0, sessionConsent });
+      // A consent that the deletion forgets would ask again; keep it so the remembered branch is the one taken.
+      sessionConsent.forgetSession = () => {};
+      await call('attach', 'f1', 'example-plugin', FILES);
+      const request = call('request', 'f1', file(folder, 'src/calc.py', null, reveal));
+      leave(call);
+      await assert.rejects(request, error);
+      assert.equal(asked.length, 0, 'the kept consent is used');
+      assert.equal(opened.length, 0);
+      assert.equal(revealed.length, 0);
+    }
+  }
+});
+
+test('the desktop keeps session consents in its own file; an unreadable file asks again', async () => {
+  const { createSessionConsent } = desktop;
+  assert.equal(typeof createSessionConsent, 'function');
+  const { folder } = sessionFolder();
+  const store = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'plugin-sessions-')), 'data', 'sessions.json');
+  const consent = createSessionConsent(store);
+  assert.equal(consent.has('example-plugin', 's-1', folder), false);
+  consent.add('example-plugin', 's-1', folder);
+  consent.add('example-plugin', 's-2', folder);
+  consent.add('other-plugin', 's-1', folder);
+  assert.deepEqual(JSON.parse(fs.readFileSync(store, 'utf8')),
+    { version: 1, plugins: { 'example-plugin': { 's-1': folder, 's-2': folder }, 'other-plugin': { 's-1': folder } } });
+  if (process.platform !== 'win32') assert.equal(fs.statSync(store).mode & 0o777, 0o600);
+  assert.equal(createSessionConsent(store).has('example-plugin', 's-1', folder), true);
+  assert.equal(createSessionConsent(store).has('example-plugin', 's-1', `${folder}-other`), false);
+  assert.equal(createSessionConsent(store).has('example-plugin', 's-3', folder), false);
+  assert.equal(createSessionConsent(store).has('__proto__', 's-1', folder), false);
+  assert.equal(createSessionConsent(store).has('example-plugin', '__proto__', folder), false);
+  createSessionConsent(store).forgetSession('s-1');
+  assert.deepEqual(JSON.parse(fs.readFileSync(store, 'utf8')),
+    { version: 1, plugins: { 'example-plugin': { 's-2': folder }, 'other-plugin': {} } });
+  fs.writeFileSync(store, 'not json');
+  const unreadable = createSessionConsent(store);
+  assert.equal(unreadable.has('example-plugin', 's-2', folder), false);
+  const { call, asked } = fixture({ answer: 0, sessionConsent: unreadable });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  assert.deepEqual(await call('request', 'f1', file(folder, 'src/calc.py', null, false, 's-2')), { opened: 'vscode' });
+  assert.equal(asked.length, 1, 'an unreadable file asks again');
+  // A file that cannot be written keeps the consent for this run only.
+  const blocked = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'plugin-sessions-')), 'file');
+  fs.writeFileSync(blocked, '');
+  const memoryOnly = createSessionConsent(path.join(blocked, 'sessions.json'));
+  memoryOnly.add('example-plugin', 's-1', folder);
+  assert.equal(memoryOnly.has('example-plugin', 's-1', folder), true);
+  assert.equal(createSessionConsent(path.join(blocked, 'sessions.json')).has('example-plugin', 's-1', folder), false);
+});
+
+test('a deleted session is forgotten for every plugin', async () => {
+  const { folder } = sessionFolder();
+  const { call, asked, sessionConsent } = fixture({ answer: 0 });
+  await call('attach', 'f1', 'example-plugin', FILES);
+  await call('request', 'f1', file(folder, 'src/calc.py'));
+  await call('request', 'f1', file(folder, 'src/calc.py', null, false, 's-2'));
+  assert.equal(await call('forget-session', 's-1'), true);
+  assert.deepEqual([...sessionConsent.kept.keys()], ['example-plugin s-2']);
+  await call('request', 'f1', file(folder, 'src/calc.py'));
+  assert.equal(asked.length, 3, 'the deleted session is asked again');
+  assert.throws(() => call('forget-session', 's 1'), /Invalid session/);
 });
 
 const posix = { skip: process.platform === 'win32' ? 'POSIX shell' : false };
@@ -362,7 +574,7 @@ test('a frame that detaches while its command waits for the person starts nothin
 
 test('dispose removes the channels', () => {
   const { handlers, controller } = fixture();
-  assert.equal(handlers.size, 3);
+  assert.equal(handlers.size, 4);
   controller.dispose();
   assert.equal(handlers.size, 0);
 });

@@ -40,12 +40,22 @@ export interface PluginDesktopNativeApi {
   attach: (frameKey: string, pluginId: string, grants: PluginDesktopGrants) => Promise<boolean>;
   request: (frameKey: string, request: { action: string; params: Record<string, unknown> }) => Promise<unknown>;
   detach: (frameKey: string) => Promise<boolean>;
+  /** Forgets every plugin's consent to open the files of a session Swarm deleted. */
+  forgetSession?: (sessionId: string) => Promise<boolean>;
   onEvent?: (callback: (payload: { frameKey: string; event: PluginDesktopEvent }) => void) => () => void;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value);
 const keysOf = (value: Record<string, unknown>) => Object.keys(value).sort().join(',');
+const SESSION_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
+const MAX_TITLE = 200;
+
+// How many times Swarm reported each session deleted while this page runs (`forgetDeletedSessions`). The desktop app
+// ends only the opens it already holds when a session is deleted; an open whose lookup of the session's record a
+// deletion overtook is refused here, before it reaches the desktop app.
+const sessionDeletions = new Map<string, number>();
+const deletionsOf = (sessionId: string) => sessionDeletions.get(sessionId) ?? 0;
 
 interface ActionRule {
   /** Whether the manifest's grants allow the action. */
@@ -66,22 +76,26 @@ const ACTIONS: Record<string, ActionRule> = {
     personal: false,
   },
   // Opens a file of a session's folder in the person's code editor at a line, or shows it in the file manager; a
-  // folder opens in the editor too. The session is the one the host shows the frame for, never one the plugin
-  // picks: a request that names another session, or comes from a frame shown for no session, is refused. The folder
-  // is the session's own, read from Swarm's session record (`sessionFolderOf`), never one the plugin names.
+  // folder opens in the editor too. The plugin names the session. The folder and the title are the session's own,
+  // read from Swarm's session record (`sessionFolderOf`, `sessionTitleOf`), never ones the plugin names. The desktop
+  // app opens nothing of a session until the person allows this plugin, once for that session and folder, in a
+  // dialog that names the plugin, the session's title and its folder.
   openFile: {
     granted: grants => grants.sessionFiles === true,
     params: p => keysOf(p) === 'line,path,reveal,sessionId'
-      && typeof p.sessionId === 'string' && /^[A-Za-z0-9_.:-]{1,200}$/.test(p.sessionId)
+      && typeof p.sessionId === 'string' && SESSION_ID.test(p.sessionId)
       && typeof p.path === 'string' && p.path.length > 0 && p.path.length <= 4096
       && (p.line === null || (Number.isSafeInteger(p.line) && (p.line as number) > 0)) && typeof p.reveal === 'boolean',
     personal: true,
     async prepare(p, frame) {
-      const bound = frame.session ? frame.session() : null;
-      if (!bound || bound !== p.sessionId) throw new Error('SESSION_NOT_BOUND');
-      const folder = frame.sessionFolder ? await frame.sessionFolder(p.sessionId as string) : null;
+      const sessionId = p.sessionId as string;
+      const deletions = deletionsOf(sessionId);
+      const metadata = frame.sessionMetadata ? await frame.sessionMetadata(sessionId) : null;
+      // From here to the desktop app's request only promise callbacks run, so no deletion event comes between.
+      if (deletionsOf(sessionId) !== deletions) throw new Error('SESSION_DELETED');
+      const folder = sessionFolderOf(metadata);
       if (!folder) throw new Error('NO_SESSION_FOLDER');
-      return { folder, path: p.path, line: p.line, reveal: p.reveal };
+      return { sessionId, title: sessionTitleOf(metadata, sessionId), folder, path: p.path, line: p.line, reveal: p.reveal };
     },
   },
   // Asks the person for a folder through the system dialog; commands run only in a folder chosen this way.
@@ -120,6 +134,35 @@ export function sessionFolderOf(metadata: unknown): string | null {
   return null;
 }
 
+/**
+ * The title the person knows a session by, from its `session.get_metadata` record, on one line and at most 200
+ * characters; the session ID when the record has none.
+ */
+export function sessionTitleOf(metadata: unknown, sessionId: string): string {
+  const title = isRecord(metadata) && typeof metadata.title === 'string'
+    ? metadata.title.replace(/[\s\p{Cc}]+/gu, ' ').trim() : '';
+  return (title || sessionId).slice(0, MAX_TITLE);
+}
+
+/**
+ * Forgets in the desktop app every plugin's consent to open the files of a session Swarm deleted, and refuses the
+ * opens of it still reading its record: Swarm announces each deleted session with a `session.deleted` event. Returns
+ * the function that stops listening.
+ */
+export function forgetDeletedSessions(
+  on: (event: string, handler: (event: { payload: Record<string, unknown> }) => void) => () => void,
+  api: PluginDesktopNativeApi | undefined,
+): () => void {
+  const forgetSession = api?.forgetSession;
+  if (!forgetSession) return () => {};
+  return on('session.deleted', ({ payload }) => {
+    const sessionId = isRecord(payload) ? payload.session_id : undefined;
+    if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return;
+    sessionDeletions.set(sessionId, deletionsOf(sessionId) + 1);
+    void forgetSession(sessionId).catch(() => {});
+  });
+}
+
 /** The actions the grants allow, in a stable order. */
 export function grantedActions(grants: PluginDesktopGrants): string[] {
   return Object.keys(ACTIONS).filter(action => ACTIONS[action].granted(grants)).sort();
@@ -140,13 +183,8 @@ export interface PluginDesktopFrame {
   post: (message: unknown) => void;
   /** Whether the person's input is active now (navigator.userActivation.isActive). */
   activated: () => boolean;
-  /**
-   * The session the host shows this frame for; null or absent when the frame is shown for no session. `openFile`
-   * takes only this session.
-   */
-  session?: () => string | null;
-  /** The folder of a session, from Swarm's own session record; null when it has none. */
-  sessionFolder?: (sessionId: string) => Promise<string | null>;
+  /** A session's `session.get_metadata` record, from Swarm's own store: its folder and its title. */
+  sessionMetadata?: (sessionId: string) => Promise<unknown>;
 }
 
 /** Relays one plugin frame's desktop requests for as long as the frame is drawn; `dispose` forgets the frame. */

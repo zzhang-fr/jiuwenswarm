@@ -56,6 +56,7 @@ const desktopApi = Object.freeze({
     attach: (frameKey, pluginId, grants) => invoke('desktop:plugin:attach', frameKey, pluginId, grants),
     request: (frameKey, request) => invoke('desktop:plugin:request', frameKey, request),
     detach: frameKey => invoke('desktop:plugin:detach', frameKey),
+    forgetSession: sessionId => invoke('desktop:plugin:forget-session', sessionId),
     onEvent: callback => {
       const listener = (_event, payload) => callback(payload);
       ipcRenderer.on('desktop:plugin:event', listener);

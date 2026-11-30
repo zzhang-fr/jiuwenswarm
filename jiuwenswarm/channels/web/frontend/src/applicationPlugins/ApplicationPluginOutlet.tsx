@@ -7,6 +7,7 @@ import type {
   ApplicationPluginTaskRuntimeProps,
 } from './types';
 import { createPluginPagesRelay, intersectRects, type PluginPageRect } from './pluginPages';
+import { createPluginDesktopRelay, type PluginDesktopGrants } from './pluginDesktop';
 import './applicationPlugins.css';
 
 type BundledPluginModule = {
@@ -131,9 +132,37 @@ function usePluginPages(frame: RefObject<HTMLIFrameElement | null>, contribution
   }, [frame, contribution.plugin_id, contribution.id, origins]);
 }
 
+/** In the desktop app, relays the frame's desktop action requests while the frame is drawn (pluginDesktop.ts). */
+function usePluginDesktop(frame: RefObject<HTMLIFrameElement | null>, contribution: ApplicationPluginContribution) {
+  const grantsKey = JSON.stringify({
+    externalLinks: contribution.external_links ?? [],
+  });
+  useEffect(() => {
+    const api = window.jiuwenDesktop?.pluginDesktop;
+    const element = frame.current;
+    const parsed = JSON.parse(grantsKey) as Required<PluginDesktopGrants>;
+    const grants: PluginDesktopGrants = {};
+    if (parsed.externalLinks.length) grants.externalLinks = parsed.externalLinks;
+    if (!api || !element || !Object.keys(grants).length) return undefined;
+    const frameKey = `${contribution.plugin_id}:${contribution.id}:${Math.random().toString(36).slice(2, 10)}`;
+    const relay = createPluginDesktopRelay(api, {
+      target: () => element.contentWindow,
+      post: (message) => element.contentWindow?.postMessage(message, '*'),
+      activated: () => navigator.userActivation?.isActive === true,
+    }, contribution.plugin_id, grants, frameKey);
+    const onMessage = (event: MessageEvent) => relay.onMessage(event);
+    window.addEventListener('message', onMessage);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      relay.dispose();
+    };
+  }, [frame, contribution.plugin_id, contribution.id, grantsKey]);
+}
+
 function ApplicationPluginFrame({ contribution }: { contribution: ApplicationPluginContribution }) {
   const frame = useRef<HTMLIFrameElement>(null);
   usePluginPages(frame, contribution);
+  usePluginDesktop(frame, contribution);
   return (
     <iframe
       ref={frame}

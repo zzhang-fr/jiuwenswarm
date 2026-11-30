@@ -4,8 +4,8 @@ FROM ${BASE_IMAGE}
 USER root
 
 ARG PIP_EXTRA_ARGS="-i https://mirrors.aliyun.com/pypi/simple/"
-ARG AGENT_PROTOCOL_REPOS=https://gitcode.com/openJiuwen/agent-protocol.git
-ARG AGENT_PROTOCOL_COMMIT=10ad4a2eeff11e0600c06a8235a797c5dd9f0a38
+ARG AGENT_PROTOCOL_REPOS=https://github.com/zzhang-fr/agent-protocol.git
+ARG AGENT_PROTOCOL_COMMIT=124215b6dbfaa1020f908ee8c5a67a702a9828b9
 
 # Match the OpenShift Python images: SCC may assign the runtime UID.
 RUN groupadd --gid 1000 app \

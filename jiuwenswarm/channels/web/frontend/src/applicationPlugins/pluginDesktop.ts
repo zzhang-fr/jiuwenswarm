@@ -51,6 +51,12 @@ const keysOf = (value: Record<string, unknown>) => Object.keys(value).sort().joi
 const SESSION_ID = /^[A-Za-z0-9_.:-]{1,200}$/;
 const MAX_TITLE = 200;
 
+// How many times Swarm reported each session deleted while this page runs (`forgetDeletedSessions`). The desktop app
+// ends only the opens it already holds when a session is deleted; an open whose lookup of the session's record a
+// deletion overtook is refused here, before it reaches the desktop app.
+const sessionDeletions = new Map<string, number>();
+const deletionsOf = (sessionId: string) => sessionDeletions.get(sessionId) ?? 0;
+
 interface ActionRule {
   /** Whether the manifest's grants allow the action. */
   granted: (grants: PluginDesktopGrants) => boolean;
@@ -83,7 +89,10 @@ const ACTIONS: Record<string, ActionRule> = {
     personal: true,
     async prepare(p, frame) {
       const sessionId = p.sessionId as string;
+      const deletions = deletionsOf(sessionId);
       const metadata = frame.sessionMetadata ? await frame.sessionMetadata(sessionId) : null;
+      // From here to the desktop app's request only promise callbacks run, so no deletion event comes between.
+      if (deletionsOf(sessionId) !== deletions) throw new Error('SESSION_DELETED');
       const folder = sessionFolderOf(metadata);
       if (!folder) throw new Error('NO_SESSION_FOLDER');
       return { sessionId, title: sessionTitleOf(metadata, sessionId), folder, path: p.path, line: p.line, reveal: p.reveal };
@@ -136,8 +145,9 @@ export function sessionTitleOf(metadata: unknown, sessionId: string): string {
 }
 
 /**
- * Forgets in the desktop app every plugin's consent to open the files of a session Swarm deleted: Swarm announces
- * each deleted session with a `session.deleted` event. Returns the function that stops listening.
+ * Forgets in the desktop app every plugin's consent to open the files of a session Swarm deleted, and refuses the
+ * opens of it still reading its record: Swarm announces each deleted session with a `session.deleted` event. Returns
+ * the function that stops listening.
  */
 export function forgetDeletedSessions(
   on: (event: string, handler: (event: { payload: Record<string, unknown> }) => void) => () => void,
@@ -147,7 +157,9 @@ export function forgetDeletedSessions(
   if (!forgetSession) return () => {};
   return on('session.deleted', ({ payload }) => {
     const sessionId = isRecord(payload) ? payload.session_id : undefined;
-    if (typeof sessionId === 'string' && SESSION_ID.test(sessionId)) void forgetSession(sessionId).catch(() => {});
+    if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) return;
+    sessionDeletions.set(sessionId, deletionsOf(sessionId) + 1);
+    void forgetSession(sessionId).catch(() => {});
   });
 }
 

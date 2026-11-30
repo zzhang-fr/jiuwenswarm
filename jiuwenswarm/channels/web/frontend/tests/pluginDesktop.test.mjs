@@ -140,6 +140,40 @@ test('a session Swarm deletes is forgotten in the desktop app', async () => {
   assert.equal(handlers.size, 0, 'nothing to forget without the desktop app');
 });
 
+test('an open whose session record a deletion overtakes is refused before it reaches the desktop app', async () => {
+  const handlers = new Map();
+  const on = (event, handler) => { handlers.set(event, handler); return () => handlers.delete(event); };
+  const forgotten = [];
+  const stop = forgetDeletedSessions(on, { forgetSession: async id => { forgotten.push(id); return true; } });
+  const calls = [];
+  const posted = [];
+  const target = {};
+  const lookups = new Map();
+  const relay = createPluginDesktopRelay({
+    attach: async () => true,
+    request: async (key, value) => { calls.push(value.params.sessionId); return { opened: 'vscode' }; },
+    detach: async () => true,
+  }, {
+    target: () => target, post: message => posted.push(message), activated: () => true,
+    sessionMetadata: id => new Promise(resolve => { lookups.set(id, resolve); }),
+  }, 'example-plugin', { sessionFiles: true }, 'plugin:page:k2');
+  const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  relay.onMessage({ source: target, data: request(20, 'openFile', { sessionId: 'del-1', path: 'calc.py', line: null, reveal: false }) });
+  relay.onMessage({ source: target, data: request(21, 'openFile', { sessionId: 'kept-1', path: 'calc.py', line: null, reveal: false }) });
+  await settle();
+  assert.deepEqual([...lookups.keys()], ['del-1', 'kept-1']);
+  // The deletion is handled while both lookups wait; the deleted session's record then comes back stale.
+  handlers.get('session.deleted')({ payload: { session_id: 'del-1' } });
+  lookups.get('del-1')({ project_dir: '/work/a', title: 'Deleted' });
+  lookups.get('kept-1')({ project_dir: '/work/b', title: 'Kept' });
+  await settle(); await settle();
+  assert.deepEqual(forgotten, ['del-1']);
+  assert.deepEqual(calls, ['kept-1'], 'only the session not deleted reaches the desktop app');
+  const results = Object.fromEntries(posted.filter(m => m.type === 'result').map(m => [m.id, m.ok ? m.value : m.error.code]));
+  assert.deepEqual(results, { 20: 'SESSION_DELETED', 21: { opened: 'vscode' } });
+  stop();
+});
+
 test('commands: the person starts one, cancel needs no input, and only this frame\'s events reach the frame', async () => {
   const actions = grantedActions({ commands: true });
   assert.ok(parsePluginDesktopRequest(request(1, 'chooseFolder', {}), actions));

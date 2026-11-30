@@ -2452,6 +2452,14 @@
     "npcSessionReadOnly": "This is an application NPC conversation. Continue the conversation in the app.",
     "recordingInProgress": "Recording. Select Stop to transcribe.",
     "toolResultLabel": "Tool result",
+    "fileLink": {
+      "notInFolder": "This file is not in the session's folder, or it does not exist.",
+      "noFolder": "This session has no project folder to open files from.",
+      "worktreeInvalid": "This session's worktree is not available.",
+      "noEditor": "No code editor found. Install Cursor, VS Code or Zed to open files.",
+      "notAFile": "This link names a folder with a line.",
+      "failed": "The file could not be opened."
+    },
     "duplexControls": {
       "sharingVideo": "WorkSwarm is receiving shared video",
       "screenOrWindow": "Screen or window",

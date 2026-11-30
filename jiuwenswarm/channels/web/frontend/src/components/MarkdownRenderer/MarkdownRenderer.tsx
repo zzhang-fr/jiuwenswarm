@@ -48,7 +48,9 @@ function MarkdownLink({ href, children, ...props }: AnchorHTMLAttributes<HTMLAnc
   // http(s) 链接始终新开标签页（target=_blank），不论是否提供 onLinkClick；
   // 锚点链接不开新页；内部相对链接：提供 onLinkClick 时交给其拦截（不开新页），
   // 未提供时保持新开标签（与历史行为一致，避免相对链接在当前页导航破坏 SPA）。
-  const openInNewTab = isExternalLink || (!isFragmentLink && !onLinkClick);
+  // A link whose target the URL check emptied never reaches onLinkClick; it opens as it does without one, so it never
+  // reloads the page in place.
+  const openInNewTab = isExternalLink || (!isFragmentLink && (!onLinkClick || !href));
 
   return (
     <a

@@ -67,6 +67,8 @@ export interface JiuwenElectronDesktopApi {
   readonly pages?: import('../applicationPlugins/pluginPages').PluginPagesNativeApi;
   /** Desktop actions an application plugin's frame asks for (applicationPlugins/pluginDesktop.ts). */
   readonly pluginDesktop?: import('../applicationPlugins/pluginDesktop').PluginDesktopNativeApi;
+  /** Opens a file of a session's folder in the code editor, for a link the person clicked in the chat (features/chatFileLinks.ts). */
+  readonly openChatFile?: (folder: string, path: string, line: number | null) => Promise<{ opened: string }>;
   /** One identifier per application start, shared by its windows (Gateway S_09). */
   readonly launchId?: string;
   readonly apiBase?: string;

@@ -2452,6 +2452,14 @@
     "npcSessionReadOnly": "这是应用的 NPC 会话。请在应用内继续对话。",
     "recordingInProgress": "正在录音，点击停止后转写。",
     "toolResultLabel": "工具结果",
+    "fileLink": {
+      "notInFolder": "该文件不在会话的文件夹中，或文件不存在。",
+      "noFolder": "该会话没有可打开文件的项目文件夹。",
+      "worktreeInvalid": "该会话的工作树不可用。",
+      "noEditor": "未找到代码编辑器。请安装 Cursor、VS Code 或 Zed 以打开文件。",
+      "notAFile": "该链接指向带行号的文件夹。",
+      "failed": "无法打开该文件。"
+    },
     "duplexControls": {
       "sharingVideo": "WorkSwarm 正在接收共享画面",
       "screenOrWindow": "屏幕或窗口",

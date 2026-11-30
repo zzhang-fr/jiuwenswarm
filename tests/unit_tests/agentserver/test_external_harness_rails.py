@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -514,6 +515,10 @@ def _capture_start(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     return captured
 
 
+def _settings_of(config: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(Path(config["settings"]).read_text(encoding="utf-8"))
+
+
 async def _start(tmp_path: Any, config: dict[str, Any]) -> Any:
     return await external_harness_helpers.start_external_harness(
         session_id="session-1",
@@ -611,7 +616,8 @@ async def test_start_without_rail_extensions_gives_the_cli_no_hooks(
 
     await _start(tmp_path, {"model": {"model": "haiku", "api_base": "https://example.invalid"}})
 
-    assert "settings" not in captured["create"]["config"]
+    # The settings carry the pinned route of the CLI's requests, and no hooks.
+    assert "hooks" not in _settings_of(captured["create"]["config"])
     # A Claude Code session also observes the CLI's report of its commands.
     assert callable(captured["io"].pop("event_observer"))
     assert captured["io"] == {"emit_turn_lifecycle": True}
@@ -629,7 +635,7 @@ async def test_start_with_rail_extensions_gives_the_cli_their_hooks(
 
     await _start(tmp_path, {"model": {"model": "haiku"}})
 
-    settings = json.loads(captured["create"]["config"]["settings"])
+    settings = _settings_of(captured["create"]["config"])
     hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]
     assert hook == {"type": "http", "url": rails.hook_url("session-1"), "timeout": 90}
     assert rails.serves("session-1")
@@ -684,8 +690,14 @@ async def test_start_of_an_expert_with_its_own_endpoint_gives_the_cli_the_hooks(
     await _start(tmp_path, {"model": endpoint, "settings_env": {"X": "1"}})
 
     config = captured["create"]["config"]
-    assert config["model"] == endpoint
-    hook = json.loads(config["settings"])["hooks"]["PreToolUse"][0]["hooks"][0]
+    # The endpoint and settings_env are in the settings file, which the CLI gets by its path.
+    assert config["model"] == {"model": "haiku"}
+    assert "settings_env" not in config
+    settings = _settings_of(config)
+    assert settings["env"]["ANTHROPIC_BASE_URL"] == "https://example.invalid"
+    assert settings["env"]["ANTHROPIC_AUTH_TOKEN"] == "k-1"
+    assert settings["env"]["X"] == "1"
+    hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]
     assert hook["url"] == rails.hook_url("session-1")
     assert rails.serves("session-1")
     rails._server.close()  # pylint: disable=protected-access

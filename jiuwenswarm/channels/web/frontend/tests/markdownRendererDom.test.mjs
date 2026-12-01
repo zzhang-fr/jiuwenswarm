@@ -798,6 +798,91 @@ test('preserves internal link handling with either MathML export setting', async
   }
 });
 
+test('a link whose target the URL check empties opens as it does without onLinkClick', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>');
+  const restore = installGlobals({
+    HTMLElement: dom.window.HTMLElement,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    Node: dom.window.Node,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    window: dom.window,
+  });
+  const container = dom.window.document.querySelector('#root');
+  const handledLinks = [];
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(createElement(MarkdownRenderer, {
+        content: '[README.md:12](README.md:12) [script](javascript:alert(1)) [calc](src/calc.py:3)',
+        onLinkClick: (href) => {
+          handledLinks.push(href);
+          return true;
+        },
+      }));
+    });
+    const [emptied, script, file] = container.querySelectorAll('a');
+    for (const link of [emptied, script]) {
+      assert.equal(link.getAttribute('href'), '');
+      assert.equal(link.target, '_blank');
+      const event = new dom.window.MouseEvent('click', { bubbles: true, cancelable: true });
+      await act(async () => { link.dispatchEvent(event); });
+      assert.equal(event.defaultPrevented, false);
+    }
+    assert.equal(file.getAttribute('href'), 'src/calc.py:3');
+    assert.equal(file.hasAttribute('target'), false);
+    assert.deepEqual(handledLinks, []);
+  } finally {
+    await act(async () => root.unmount());
+    restore();
+    dom.window.close();
+  }
+});
+
+test('with a link handler, a Windows path with its drive reaches the handler; without one it is emptied', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>');
+  const restore = installGlobals({
+    HTMLElement: dom.window.HTMLElement,
+    IS_REACT_ACT_ENVIRONMENT: true,
+    Node: dom.window.Node,
+    document: dom.window.document,
+    navigator: dom.window.navigator,
+    window: dom.window,
+  });
+  const container = dom.window.document.querySelector('#root');
+  const content = '[calc.py:12](C:\\proj\\src\\calc.py:12) [notes](D:/proj/notes.md) [scheme](cx:/a)';
+  const handledLinks = [];
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(createElement(MarkdownRenderer, {
+        content,
+        onLinkClick: (href) => {
+          handledLinks.push(href);
+          return true;
+        },
+      }));
+    });
+    const [backslash, slash, scheme] = container.querySelectorAll('a');
+    assert.equal(backslash.getAttribute('href'), 'C:%5Cproj%5Csrc%5Ccalc.py:12');
+    assert.equal(slash.getAttribute('href'), 'D:/proj/notes.md');
+    assert.equal(scheme.getAttribute('href'), '');
+    for (const link of [backslash, slash]) {
+      assert.equal(link.hasAttribute('target'), false);
+      const event = new dom.window.MouseEvent('click', { bubbles: true, cancelable: true });
+      await act(async () => { link.dispatchEvent(event); });
+      assert.equal(event.defaultPrevented, true);
+    }
+    assert.deepEqual(handledLinks, ['C:%5Cproj%5Csrc%5Ccalc.py:12', 'D:/proj/notes.md']);
+    await act(async () => { root.render(createElement(MarkdownRenderer, { content })); });
+    for (const link of container.querySelectorAll('a')) assert.equal(link.getAttribute('href'), '');
+  } finally {
+    await act(async () => root.unmount());
+    restore();
+    dom.window.close();
+  }
+});
+
 test('renders dollar and native LaTeX delimiters through KaTeX', async () => {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>');
   const restore = installGlobals({

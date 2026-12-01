@@ -56,6 +56,9 @@ import { openArtifactPanel } from '../../features/teamPanelState';
 import { openSingleAgentPanel } from '../../features/singleAgentPanelState';
 import { WebUIHost } from '../../features/webui';
 import { openFileInDesktopBrowser } from '../../features/desktopBrowserFile';
+import { chatFileLinkHandler } from '../../features/chatFileLinks';
+import { toast } from '../ui/Toast/toastStore';
+import i18n from '../../i18n';
 import { executeDesktopSave, type DesktopSaveApiResult } from '../../utils/desktopSave';
 import { FileIcon } from '../FileIcon';
 import { isEnterprise } from '../../edition';
@@ -95,6 +98,29 @@ const CHAT_FILE_CATEGORY_LABEL_KEY: Record<ChatFileCategory, string> = {
   document: 'chatUi.fileTypeDocument',
   file: 'chatUi.fileTypeFile',
 };
+
+const CHAT_FILE_ERRORS: Record<string, string> = {
+  FILE_NOT_IN_SESSION_FOLDER: 'chat.fileLink.notInFolder',
+  NO_SESSION_FOLDER: 'chat.fileLink.noFolder',
+  WORKTREE_INVALID: 'chat.fileLink.worktreeInvalid',
+  NO_CODE_EDITOR: 'chat.fileLink.noEditor',
+  NOT_A_FILE: 'chat.fileLink.notAFile',
+};
+
+// In the desktop app, a link of the chat to a file of the session's folder opens it in the code editor
+// (features/chatFileLinks.ts). On the web the chat keeps the renderer's own link handling.
+const openChatFile = typeof window !== 'undefined' ? window.jiuwenDesktop?.openChatFile : undefined;
+const chatLinkClick = openChatFile
+  ? chatFileLinkHandler({
+    openChatFile,
+    activeSessionId: () => useChatStore.getState().activeSessionId,
+    sessionMetadata: (sessionId) => webRequest<unknown>('session.get_metadata', { session_id: sessionId }),
+    openOther: (href) => { window.open(href, '_blank', 'noopener,noreferrer'); },
+    failed: (code) => {
+      toast.open({ content: i18n.t(CHAT_FILE_ERRORS[code] ?? 'chat.fileLink.failed'), variant: 'error' });
+    },
+  })
+  : undefined;
 
 function openArtifactPanelForActiveMode(selectedArtifactId: string): void {
   const sessionId = useChatStore.getState().activeSessionId;
@@ -258,6 +284,7 @@ function TeamLeaderPlainTextMessage({
           messageId={messageId}
           isStreaming={isStreaming}
           disableInteraction={disableA2UIInteraction}
+          onLinkClick={chatLinkClick}
         />
       </div>
       {!isStreaming && !hideMeta && (
@@ -1202,6 +1229,7 @@ export const MessageItem = memo(function MessageItem({
                   messageId={id}
                   isStreaming={true}
                   disableInteraction={disableA2UIInteraction}
+                  onLinkClick={chatLinkClick}
                 />
               )
             ) : (
@@ -1218,6 +1246,7 @@ export const MessageItem = memo(function MessageItem({
                     content={content}
                     messageId={id}
                     disableInteraction={disableA2UIInteraction}
+                    onLinkClick={chatLinkClick}
                   />
                 )}
                 {!isUser && visibleMediaItems && (

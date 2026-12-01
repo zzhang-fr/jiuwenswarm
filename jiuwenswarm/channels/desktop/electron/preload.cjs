@@ -63,6 +63,8 @@ const desktopApi = Object.freeze({
       return () => ipcRenderer.removeListener('desktop:plugin:event', listener);
     },
   }),
+  // Opens a file of a session's folder in the code editor, for a link the person clicked in Swarm's own chat.
+  openChatFile: (folder, path, line) => invoke('desktop:chat:open-file', { folder, path, line }),
   launchId,
   apiBase: frontendOnly ? 'http://127.0.0.1:19000' : '',
   wsBase: frontendOnly ? 'ws://127.0.0.1:19000' : '',

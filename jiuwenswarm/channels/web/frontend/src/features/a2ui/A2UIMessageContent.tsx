@@ -21,6 +21,8 @@ interface A2UIMessageContentProps {
   messageId: string;
   isStreaming?: boolean;
   disableInteraction?: boolean;
+  /** Handles the clicks on the text's non-web links (MarkdownRenderer's `onLinkClick`). */
+  onLinkClick?: (href: string) => boolean | void;
 }
 
 type RenderPart =
@@ -51,6 +53,7 @@ export const A2UIMessageContent = memo(function A2UIMessageContent({
   messageId,
   isStreaming = false,
   disableInteraction = false,
+  onLinkClick,
 }: A2UIMessageContentProps) {
   const { processMessages } = useA2UIActions();
   const { t } = useTranslation();
@@ -164,6 +167,7 @@ export const A2UIMessageContent = memo(function A2UIMessageContent({
               content={part.text}
               className="chat-markdown"
               isStreaming={isStreaming}
+              onLinkClick={onLinkClick}
             />
           );
         }

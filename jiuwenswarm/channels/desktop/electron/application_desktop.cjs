@@ -7,6 +7,7 @@ const { pathToFileURL } = require('node:url');
 const { parseOriginPattern } = require('./application_pages.cjs');
 
 const CHANNEL = 'desktop:plugin:';
+const CHAT_FILE_CHANNEL = 'desktop:chat:open-file';
 const MAX_FRAMES = 16;
 const FRAME_KEY = /^[A-Za-z0-9_.:-]{1,200}$/;
 const PLUGIN_ID = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -83,6 +84,33 @@ async function insideFolder(folder, target) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Opens a path `insideFolder` found in the first code editor the system knows, a file at a line and a folder without
+ * one; answers `{opened: <editor>}`. Nothing is awaited before the editor is called.
+ */
+async function openInEditor(shell, app, found, line) {
+  const folder = found.stat.isDirectory();
+  if (!folder && !found.stat.isFile()) throw new Error('NOT_A_FILE');
+  if (folder && line !== null) throw new Error('NOT_A_FILE');
+  const editor = EDITORS.find(scheme => app.getApplicationNameForProtocol(`${scheme}://`) !== '');
+  if (!editor) throw new Error('NO_CODE_EDITOR');
+  await shell.openExternal(editorUrl(editor, found.real, line));
+  return { opened: editor };
+}
+
+/**
+ * Opens a file of a session's folder, or a folder of it, in the person's code editor, for a link the person clicked in
+ * Swarm's own chat. The renderer names the folder, which it reads from Swarm's session record, and the path and the
+ * line of the link. A path that leads outside the folder, links resolved, is refused.
+ */
+async function openChatFile({ shell, app }, params) {
+  if (!isObject(params) || Object.keys(params).sort().join(',') !== 'folder,line,path'
+    || !(params.line === null || (Number.isSafeInteger(params.line) && params.line > 0))) throw new Error('SCHEMA_ERROR');
+  const found = await insideFolder(params.folder, params.path);
+  if (!found) throw new Error('FILE_NOT_IN_SESSION_FOLDER');
+  return openInEditor(shell, app, found, params.line);
 }
 
 /**
@@ -332,14 +360,7 @@ function createApplicationDesktop({
       shell.showItemInFolder(found.real);
       return { opened: 'folder' };
     }
-    // A folder opens in the editor as a file does, without a line.
-    const folder = found.stat.isDirectory();
-    if (!folder && !found.stat.isFile()) throw new Error('NOT_A_FILE');
-    if (folder && params.line !== null) throw new Error('NOT_A_FILE');
-    const editor = EDITORS.find(scheme => app.getApplicationNameForProtocol(`${scheme}://`) !== '');
-    if (!editor) throw new Error('NO_CODE_EDITOR');
-    await shell.openExternal(editorUrl(editor, found.real, params.line));
-    return { opened: editor };
+    return openInEditor(shell, app, found, params.line);
   }
 
   const actions = {
@@ -431,8 +452,7 @@ function createApplicationDesktop({
     },
   };
 
-  function register(name, handler) {
-    const channel = CHANNEL + name;
+  function register(name, handler, channel = CHANNEL + name) {
     ipcMain.handle(channel, (event, ...args) => {
       if (!topFrame(event, main())) throw new Error('Untrusted application desktop IPC sender');
       return handler(...args);
@@ -471,6 +491,8 @@ function createApplicationDesktop({
     sessionConsent.forgetSession(sessionId);
     return true;
   });
+  // A link to a session's file the person clicked in Swarm's own chat: no plugin asks, so no consent is asked or kept.
+  register('chat-file', params => openChatFile({ shell, app }, params), CHAT_FILE_CHANNEL);
 
   return {
     /** A frame's commands stop when the frame leaves, when the main window navigates and when its renderer exits. */

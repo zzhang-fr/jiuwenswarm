@@ -185,6 +185,24 @@ window navigates and when its renderer exits. The protocol passes nothing of
 Regression checks: `npm run test:application-desktop` from this directory and
 `npm run test:plugin-desktop` from the frontend directory.
 
+## Links to session files in the chat
+
+In the desktop app, a Markdown link of Swarm's chat whose target is a path opens
+that file of the session's folder in the person's code editor
+(`src/features/chatFileLinks.ts` of the web front end). The target is relative to
+the folder (`src/calc.py`, `./README.md`) or absolute inside it, a Windows path
+with its drive (`C:\proj\src\calc.py`) too, with an optional line as `path:12`
+or `path#L12`. The chat keeps such a Windows target for this handler; the
+Markdown renderer's URL check would read its drive as a scheme. The renderer reads the folder from Swarm's
+session record, as for `openFile` (the worktree, else the project), and calls
+`jiuwenDesktop.openChatFile(folder, path, line)`. The main process accepts the
+call (`desktop:chat:open-file`) only from the main window's main frame, opens only
+a path inside the folder, links resolved, and calls the same editor address as
+`openFile`. The person's click is the request: no dialog shows and nothing is
+kept. A refused open shows its reason in a toast. Any other link of the chat
+opens in a new window. On the web the chat's links work as the Markdown renderer
+handles them.
+
 ## Browser-agent boundary
 
 Electron enables a loopback-only CDP endpoint on a launcher-selected ephemeral

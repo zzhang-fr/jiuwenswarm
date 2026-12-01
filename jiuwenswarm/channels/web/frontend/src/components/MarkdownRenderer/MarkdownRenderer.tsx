@@ -1,8 +1,9 @@
 import { createContext, useContext, useMemo, type AnchorHTMLAttributes, type HTMLAttributes, type ImgHTMLAttributes } from 'react';
 import { GatewayImage } from '../../features/webui/client/GatewayResources';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import type { Element as HastElement } from 'hast';
 import { unescapeLiteralNewlines } from '../../utils/finalContent';
+import { isWindowsDrivePath } from '../../utils/windowsPath';
 import { getFencedCodeBlock } from './codeBlocks/fencedCode';
 import { getFencedCodeAdapter } from './codeBlocks/registry';
 import {
@@ -29,6 +30,12 @@ const MermaidCanvasMinHeightContext = createContext<number | undefined>(undefine
 export const MarkdownIncludeMathMLContext = createContext(true);
 const MarkdownLinkClickContext = createContext<MarkdownRendererProps['onLinkClick']>(undefined);
 
+// With a link handler, a target that is a Windows path with its drive stays for the handler: the URL check would read
+// its `C:` as a scheme and empty it. Without one, every target gets the URL check.
+function keepWindowsPaths(url: string): string {
+  return isWindowsDrivePath(url) ? url : defaultUrlTransform(url);
+}
+
 function MarkdownLink({ href, children, ...props }: AnchorHTMLAttributes<HTMLAnchorElement>): JSX.Element {
   const isFragmentLink = href?.startsWith('#');
   const isExternalLink = /^https?:/i.test(href ?? '');
@@ -48,7 +55,9 @@ function MarkdownLink({ href, children, ...props }: AnchorHTMLAttributes<HTMLAnc
   // http(s) 链接始终新开标签页（target=_blank），不论是否提供 onLinkClick；
   // 锚点链接不开新页；内部相对链接：提供 onLinkClick 时交给其拦截（不开新页），
   // 未提供时保持新开标签（与历史行为一致，避免相对链接在当前页导航破坏 SPA）。
-  const openInNewTab = isExternalLink || (!isFragmentLink && !onLinkClick);
+  // A link whose target the URL check emptied never reaches onLinkClick; it opens as it does without one, so it never
+  // reloads the page in place.
+  const openInNewTab = isExternalLink || (!isFragmentLink && (!onLinkClick || !href));
 
   return (
     <a
@@ -111,6 +120,7 @@ export function MarkdownRenderer({ content, className, testId, isStreaming = fal
                 remarkPlugins={MARKDOWN_REMARK_PLUGINS}
                 rehypePlugins={includeMathML ? MARKDOWN_REHYPE_PLUGINS : MARKDOWN_REHYPE_HTML_ONLY_PLUGINS}
                 components={MARKDOWN_COMPONENTS}
+                urlTransform={onLinkClick ? keepWindowsPaths : defaultUrlTransform}
               >
                 {markdown}
               </ReactMarkdown>

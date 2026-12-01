@@ -271,6 +271,50 @@ test('a file outside the folder, no editor or an undeclared grant is refused', a
   assert.equal(folders.length, 0);
 });
 
+test('a link the person clicked in Swarm\'s chat opens a file of the session folder at its line, with no dialog', async () => {
+  const { folder } = sessionFolder();
+  const { handlers, owner, opened, asked, revealed, folders, sessionConsent } = fixture({ editors: ['zed', 'vscode'] });
+  const chat = handlers.get('desktop:chat:open-file');
+  const trusted = { sender: owner.webContents, senderFrame: owner.webContents.mainFrame };
+  assert.deepEqual(await chat(trusted, { folder, path: 'src/calc.py', line: 3 }), { opened: 'vscode' });
+  assert.deepEqual(await chat(trusted, { folder, path: path.join(folder, 'src', 'calc.py'), line: null }), { opened: 'vscode' });
+  assert.deepEqual(await chat(trusted, { folder, path: './src', line: null }), { opened: 'vscode' });
+  assert.deepEqual(opened, [
+    `vscode://file${path.join(folder, 'src', 'calc.py')}:3`, `vscode://file${path.join(folder, 'src', 'calc.py')}`,
+    `vscode://file${path.join(folder, 'src')}`,
+  ]);
+  assert.equal(asked.length, 0, 'no consent dialog');
+  assert.equal(sessionConsent.kept.size, 0, 'no consent kept');
+  assert.equal(revealed.length + folders.length, 0);
+});
+
+test('a chat link outside the session folder, a folder at a line, no editor or malformed params open nothing', async () => {
+  const { base, folder } = sessionFolder();
+  const { handlers, owner, opened, folders } = fixture({ editors: ['vscode'] });
+  const chat = handlers.get('desktop:chat:open-file');
+  const trusted = { sender: owner.webContents, senderFrame: owner.webContents.mainFrame };
+  for (const target of ['../notes.txt', path.join(base, 'notes.txt'), 'link.txt', 'old.py', '..']) {
+    await assert.rejects(chat(trusted, { folder, path: target, line: null }), /FILE_NOT_IN_SESSION_FOLDER/, target);
+  }
+  await assert.rejects(chat(trusted, { folder: 'relative/folder', path: 'src/calc.py', line: null }), /FILE_NOT_IN_SESSION_FOLDER/);
+  await assert.rejects(chat(trusted, { folder, path: 'src', line: 2 }), /NOT_A_FILE/);
+  for (const params of [
+    { folder, path: 'src/calc.py', line: 0 }, { folder, path: 'src/calc.py', line: '3' }, { folder, path: 'src/calc.py' },
+    { folder, path: 'src/calc.py', line: null, reveal: true }, null, [folder],
+  ]) {
+    await assert.rejects(chat(trusted, params), /SCHEMA_ERROR/);
+  }
+  const none = fixture({ editors: [] });
+  await assert.rejects(
+    none.handlers.get('desktop:chat:open-file')(
+      { sender: none.owner.webContents, senderFrame: none.owner.webContents.mainFrame }, { folder, path: 'src/calc.py', line: null }),
+    /NO_CODE_EDITOR/,
+  );
+  assert.throws(() => chat({ sender: {}, senderFrame: {} }, { folder, path: 'src/calc.py', line: null }), /Untrusted/);
+  assert.throws(() => chat({ sender: owner.webContents, senderFrame: { child: true } }, { folder, path: 'src/calc.py', line: null }), /Untrusted/);
+  assert.equal(opened.length + none.opened.length + folders.length, 0);
+});
+
 test('the first open of a session asks the person; Allow opens and is kept for the plugin, session and folder', async () => {
   const { folder } = sessionFolder();
   const { call, opened, revealed, asked, sessionConsent } = fixture({ answer: 0 });
@@ -574,7 +618,7 @@ test('a frame that detaches while its command waits for the person starts nothin
 
 test('dispose removes the channels', () => {
   const { handlers, controller } = fixture();
-  assert.equal(handlers.size, 4);
+  assert.equal(handlers.size, 5);
   controller.dispose();
   assert.equal(handlers.size, 0);
 });

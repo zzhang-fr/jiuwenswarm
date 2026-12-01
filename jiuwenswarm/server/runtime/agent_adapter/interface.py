@@ -61,6 +61,9 @@ from jiuwenswarm.agents.harness.common.memory.config import (
     is_auto_memory_enabled,
     is_memory_enabled,
 )
+from jiuwenswarm.agents.harness.common.memory.external_memory_config import (
+    is_builtin_memory_allowed,
+)
 from jiuwenswarm.agents.harness.common.rails.interrupt.interrupt_helpers import (
     EVOLUTION_INTERRUPT_METADATA_SOURCES,
     is_interrupt_resume_payload,
@@ -1357,6 +1360,20 @@ def _split_a2ui_stream_content(previous_probe: str, content: str) -> tuple[str, 
 
 load_dotenv_runtime(dotenv_path=get_env_file(), override=True)
 apply_free_search_runtime_defaults()
+
+
+def _auto_memory_on(mode: str, config: dict) -> bool:
+    """Whether a finished turn starts the auto-memory extraction.
+
+    Extraction writes the built-in memory, so it runs only where built-in
+    memory may mount (``memory.engine`` is ``builtin`` or ``both``), and when
+    both ``auto_memory_enabled`` and the mode's ``memory.enabled`` are on.
+    """
+    return (
+        is_builtin_memory_allowed(config)
+        and is_auto_memory_enabled(mode, config)
+        and is_memory_enabled(mode, config)
+    )
 
 
 def _trigger_auto_memory_extraction(
@@ -4321,10 +4338,10 @@ class JiuWenSwarm:
                 await ExtensionRegistry.get_instance().trigger(AgentServerHookEvents.MEMORY_AFTER_CHAT, after_ctx)
 
             # auto memory: extract memories after conversation ends
-            # 需要 auto_memory_enabled 和 memory.enabled 都为 true 才触发
+            # when _auto_memory_on allows it
             mode = request.params.get("mode", "code") if isinstance(request.params, dict) else "code"
             config = get_config()
-            if is_auto_memory_enabled(mode, config) and is_memory_enabled(mode, config):
+            if _auto_memory_on(mode, config):
                 _trigger_auto_memory_extraction(adapter, request, session_id, is_stream=False)
 
         if not feedback_scheduled:
@@ -6470,10 +6487,10 @@ class JiuWenSwarm:
             await ExtensionRegistry.get_instance().trigger(AgentServerHookEvents.MEMORY_AFTER_CHAT, after_ctx)
 
         # auto memory: extract memories after conversation ends
-        # 需要 auto_memory_enabled 和 memory.enabled 都为 true 才触发
+        # when _auto_memory_on allows it
         mode = request.params.get("mode", "code") if isinstance(request.params, dict) else "code"
         config = get_config()
-        if is_auto_memory_enabled(mode, config) and is_memory_enabled(mode, config):
+        if _auto_memory_on(mode, config):
             _trigger_auto_memory_extraction(adapter, request, session_id, is_stream=True)
 
         if completion_receipt is not None:

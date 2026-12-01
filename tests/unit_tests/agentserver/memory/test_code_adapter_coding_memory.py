@@ -166,6 +166,26 @@ def test_configure_code_team_member_uses_fallback_for_rail_without_workspace_nod
     assert "workspace_path" not in observed_project_dirs
 
 
+@pytest.mark.parametrize("provider", ["", "jiuwen"])
+def test_memory_engine_none_keeps_every_coding_memory_rail_off(monkeypatch, tmp_path, provider):
+    config = {"memory": {"engine": "none", "mode": "local", "builtin": {"provider": provider}},
+              "modes": {"code": {"memory": {"enabled": True}}}}
+    adapter = interface_code.JiuwenSwarmCodeAdapter()
+    adapter._project_dir = str(tmp_path)
+    adapter._workspace_dir = str(tmp_path)
+    adapter._agent_workspace_dir = str(tmp_path / "agent")
+    monkeypatch.setattr(adapter, "_active_code_config", lambda: config)
+    created = []
+    monkeypatch.setattr(interface_code, "create_coding_memory_rail",
+                        lambda **kwargs: created.append(kwargs) or object())
+
+    assert adapter._build_coding_memory_rail() is None
+    assert created == []
+
+    config["memory"]["engine"] = "builtin"
+    assert adapter._build_coding_memory_rail() is not None
+
+
 def test_native_failed_rebuild_keeps_same_binding(monkeypatch, tmp_path):
     config = {"modes": {"code": {"memory": {"enabled": True}}},
               "embed": {"embed_model": "first"}}

@@ -479,6 +479,22 @@ def test_desktop_lock_token_contract_matches() -> None:
     assert f"/?{query_param.group(1)}=" in _read(MAIN_CJS)
 
 
+def test_gateway_window_values_contract_matches() -> None:
+    """Both launchers give the Gateway alone the window's origin and the SHA-256 of the desktop token."""
+    for name in ("JIUWENSWARM_DESKTOP_OWNER_ORIGIN", "JIUWENSWARM_DESKTOP_TOKEN_SHA256"):
+        assert name in _read(DESKTOP_APP_PY)
+        assert name in _read(MAIN_CJS)
+    main = _read(MAIN_CJS)
+    branch = re.search(r"if \(name === 'gateway' && !VITE_DEV_MODE\) \{(.*?)\} else \{(.*?)\}", main, re.DOTALL)
+    assert branch, "the Gateway branch of spawnService not found in main.cjs"
+    given, removed = branch.groups()
+    assert "env.JIUWENSWARM_DESKTOP_OWNER_ORIGIN = `http://${FRONTEND_HOST}:${ports.frontend}`;" in given
+    assert "createHash('sha256').update(desktopLockToken).digest('hex')" in given
+    assert "desktopLockToken;" not in given.replace(".update(desktopLockToken)", "")
+    assert "delete env.JIUWENSWARM_DESKTOP_OWNER_ORIGIN;" in removed
+    assert "delete env.JIUWENSWARM_DESKTOP_TOKEN_SHA256;" in removed
+
+
 def test_file_picker_whitelists_match() -> None:
     main_source = _read(MAIN_CJS)
     python_attachments = _py_assignment_value(

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import ctypes
+import hashlib
 import http.client
 import json
 import logging
@@ -573,6 +574,14 @@ def _build_child_env(
         env["JIUWENSWARM_DESKTOP_TOKEN"] = desktop_token
     else:
         env.pop("JIUWENSWARM_DESKTOP_TOKEN", None)
+    # The Gateway serves some methods (a coding CLI's sign-in) to this window alone. It gets the page's origin and
+    # the token's SHA-256, never the token, so nothing it runs can rebuild the window's cookie.
+    if desktop_token and name == "gateway":
+        env["JIUWENSWARM_DESKTOP_OWNER_ORIGIN"] = f"http://{FRONTEND_HOST}:{ports['frontend']}"
+        env["JIUWENSWARM_DESKTOP_TOKEN_SHA256"] = hashlib.sha256(desktop_token.encode("utf-8")).hexdigest()
+    else:
+        env.pop("JIUWENSWARM_DESKTOP_OWNER_ORIGIN", None)
+        env.pop("JIUWENSWARM_DESKTOP_TOKEN_SHA256", None)
     env["JIUWENSWARM_RUNTIME_WORKSPACE_READY"] = "1"
     if name == "gateway":
         env["JIUWENSWARM_GATEWAY_CONFIG_DIR"] = str(get_gateway_config_dir())

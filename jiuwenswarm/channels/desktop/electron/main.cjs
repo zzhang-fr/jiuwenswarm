@@ -1,6 +1,6 @@
 const { app, BaseWindow, BrowserWindow, clipboard, desktopCapturer, dialog, ipcMain, Menu, net, screen, session, shell, Tray, WebContentsView } = require('electron');
 const { spawn, execFile } = require('node:child_process');
-const { randomBytes, randomUUID } = require('node:crypto');
+const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const { inspect } = require('node:util');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
@@ -344,6 +344,15 @@ function spawnService(name, ports, extraArgs = []) {
     env.JIUWENSWARM_DESKTOP_TOKEN = desktopLockToken;
   } else {
     delete env.JIUWENSWARM_DESKTOP_TOKEN;
+  }
+  // The Gateway serves some methods (a coding CLI's sign-in) to this window alone. It gets the page's origin and
+  // the token's SHA-256, never the token, so nothing it runs can rebuild the window's cookie.
+  if (name === 'gateway' && !VITE_DEV_MODE) {
+    env.JIUWENSWARM_DESKTOP_OWNER_ORIGIN = `http://${FRONTEND_HOST}:${ports.frontend}`;
+    env.JIUWENSWARM_DESKTOP_TOKEN_SHA256 = createHash('sha256').update(desktopLockToken).digest('hex');
+  } else {
+    delete env.JIUWENSWARM_DESKTOP_OWNER_ORIGIN;
+    delete env.JIUWENSWARM_DESKTOP_TOKEN_SHA256;
   }
   // 启动诊断契约(desktop_app._build_child_env): 子进程失败时把 failure-*.json
   // 写入本会话诊断目录(冻结 exe 入口的 _write_child_error)。

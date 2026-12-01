@@ -19,6 +19,16 @@ test('a chat link that is a path names a file of the session, with an optional l
   assert.deepEqual(parseChatFileLink('src/'), { path: 'src/', line: null });
 });
 
+test('a Windows path with its drive names a file of the session, with an optional line', () => {
+  assert.deepEqual(parseChatFileLink('C:\\proj\\src\\calc.py'), { path: 'C:\\proj\\src\\calc.py', line: null });
+  assert.deepEqual(parseChatFileLink('C:%5Cproj%5Csrc%5Ccalc.py:12'), { path: 'C:\\proj\\src\\calc.py', line: 12 });
+  assert.deepEqual(parseChatFileLink('c:/proj/src/calc.py:12:4'), { path: 'c:/proj/src/calc.py', line: 12 });
+  assert.deepEqual(parseChatFileLink('D:\\proj\\README.md#L3'), { path: 'D:\\proj\\README.md', line: 3 });
+  for (const href of ['C:calc.py', 'C:\\proj\\a:b.py', 'C:/a.py?x=1', 'CC:/a.py', 'C:\\a.py:0']) {
+    assert.equal(parseChatFileLink(href), null, href);
+  }
+});
+
 test('a link with a scheme, a query, another fragment or a bad line is not a file of the session', () => {
   for (const href of [
     'mailto:me@example.com', 'vscode://file/etc/passwd', 'file:///etc/passwd', '//example.com/a', 'src/calc.py?x=1',
@@ -80,6 +90,20 @@ test('any other link opens in a new window, as the chat does without the handler
   none.handler('src/calc.py');
   await settle();
   assert.deepEqual(none.calls.other, ['src/calc.py']);
+});
+
+test('a Windows path opens in the session\'s folder, and with no session opens nothing', async () => {
+  const project = harness({ metadata: { project_dir: 'C:\\proj' } });
+  project.handler('C:%5Cproj%5Csrc%5Ccalc.py:12');
+  await settle();
+  assert.deepEqual(project.calls.open, [['C:\\proj', 'C:\\proj\\src\\calc.py', 12]]);
+  assert.deepEqual(project.calls.other, []);
+  const none = harness({ session: null });
+  none.handler('C:\\proj\\src\\calc.py');
+  await settle();
+  assert.deepEqual(none.calls.other, []);
+  assert.deepEqual(none.calls.open, []);
+  assert.deepEqual(none.calls.failed, ['NO_SESSION_FOLDER']);
 });
 
 test('a session with no folder, an invalid worktree or a refused open tells the person and opens nothing more', async () => {

@@ -1,14 +1,16 @@
 import { sessionFolderOf } from '../applicationPlugins/pluginDesktop';
+import { isWindowsDrivePath } from '../utils/windowsPath';
 
 /**
  * Links in Swarm's own chat to a file of the session's folder, opened in the person's code editor by the desktop app.
  *
  * A Markdown link whose target is a path names a file: relative to the session's folder (`src/calc.py`,
- * `./README.md`) or absolute inside it, with an optional line as `path:12` (`path:12:4` keeps the line) or as
- * `path#L12` (`#L12C4` and `#L12-L20` keep the first line). The folder is the session's own, read from Swarm's
- * session record; the desktop app opens only a path inside it, links resolved. The person's click is the request,
- * so nothing more is asked. A link with a scheme, a query or a fragment of another form is not a file of the session
- * and opens in a new window as a link of the chat does without this handler.
+ * `./README.md`) or absolute inside it, a Windows path with its drive (`C:\src\calc.py`) too, with an optional line
+ * as `path:12` (`path:12:4` keeps the line) or as `path#L12` (`#L12C4` and `#L12-L20` keep the first line). The
+ * folder is the session's own, read from Swarm's session record; the desktop app opens only a path inside it, links
+ * resolved. The person's click is the request, so nothing more is asked. A link with a scheme, a query or a fragment
+ * of another form is not a file of the session and opens in a new window as a link of the chat does without this
+ * handler.
  */
 export interface ChatFileLink {
   path: string;
@@ -30,7 +32,9 @@ export function parseChatFileLink(href: string): ChatFileLink | null {
   const match = LINE_FRAGMENT.exec(value) ?? LINE_SUFFIX.exec(value);
   const line = match ? Number(match[1]) : null;
   if (match) value = value.slice(0, match.index);
-  if (!value || value.length > MAX_PATH || /[:?#\0]/.test(value) || value.startsWith('//')) return null;
+  // A drive's colon is part of the path; any other colon marks a scheme.
+  const rest = isWindowsDrivePath(value) ? value.slice(2) : value;
+  if (!value || value.length > MAX_PATH || /[:?#\0]/.test(rest) || value.startsWith('//')) return null;
   return { path: value, line };
 }
 
@@ -59,7 +63,9 @@ export function chatFileLinkHandler(deps: ChatFileLinkDeps): (href: string) => b
     const link = parseChatFileLink(href);
     const sessionId = deps.activeSessionId();
     if (!link || !sessionId) {
-      deps.openOther(href);
+      // A Windows path is never a web address, so with no session it opens nothing.
+      if (link && isWindowsDrivePath(link.path)) deps.failed('NO_SESSION_FOLDER');
+      else deps.openOther(href);
       return true;
     }
     void (async () => {

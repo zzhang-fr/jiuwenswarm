@@ -190,8 +190,10 @@ Regression checks: `npm run test:application-desktop` from this directory and
 In the desktop app, a Markdown link of Swarm's chat whose target is a path opens
 that file of the session's folder in the person's code editor
 (`src/features/chatFileLinks.ts` of the web front end). The target is relative to
-the folder (`src/calc.py`, `./README.md`) or absolute inside it, with an optional
-line as `path:12` or `path#L12`. The renderer reads the folder from Swarm's
+the folder (`src/calc.py`, `./README.md`) or absolute inside it, a Windows path
+with its drive (`C:\proj\src\calc.py`) too, with an optional line as `path:12`
+or `path#L12`. The chat keeps such a Windows target for this handler; the
+Markdown renderer's URL check would read its drive as a scheme. The renderer reads the folder from Swarm's
 session record, as for `openFile` (the worktree, else the project), and calls
 `jiuwenDesktop.openChatFile(folder, path, line)`. The main process accepts the
 call (`desktop:chat:open-file`) only from the main window's main frame, opens only

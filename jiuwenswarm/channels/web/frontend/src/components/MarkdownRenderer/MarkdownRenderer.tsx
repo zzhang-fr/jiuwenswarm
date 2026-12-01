@@ -1,8 +1,9 @@
 import { createContext, useContext, useMemo, type AnchorHTMLAttributes, type HTMLAttributes, type ImgHTMLAttributes } from 'react';
 import { GatewayImage } from '../../features/webui/client/GatewayResources';
-import ReactMarkdown from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import type { Element as HastElement } from 'hast';
 import { unescapeLiteralNewlines } from '../../utils/finalContent';
+import { isWindowsDrivePath } from '../../utils/windowsPath';
 import { getFencedCodeBlock } from './codeBlocks/fencedCode';
 import { getFencedCodeAdapter } from './codeBlocks/registry';
 import {
@@ -28,6 +29,12 @@ const MarkdownStreamingContext = createContext(false);
 const MermaidCanvasMinHeightContext = createContext<number | undefined>(undefined);
 export const MarkdownIncludeMathMLContext = createContext(true);
 const MarkdownLinkClickContext = createContext<MarkdownRendererProps['onLinkClick']>(undefined);
+
+// With a link handler, a target that is a Windows path with its drive stays for the handler: the URL check would read
+// its `C:` as a scheme and empty it. Without one, every target gets the URL check.
+function keepWindowsPaths(url: string): string {
+  return isWindowsDrivePath(url) ? url : defaultUrlTransform(url);
+}
 
 function MarkdownLink({ href, children, ...props }: AnchorHTMLAttributes<HTMLAnchorElement>): JSX.Element {
   const isFragmentLink = href?.startsWith('#');
@@ -113,6 +120,7 @@ export function MarkdownRenderer({ content, className, testId, isStreaming = fal
                 remarkPlugins={MARKDOWN_REMARK_PLUGINS}
                 rehypePlugins={includeMathML ? MARKDOWN_REHYPE_PLUGINS : MARKDOWN_REHYPE_HTML_ONLY_PLUGINS}
                 components={MARKDOWN_COMPONENTS}
+                urlTransform={onLinkClick ? keepWindowsPaths : defaultUrlTransform}
               >
                 {markdown}
               </ReactMarkdown>

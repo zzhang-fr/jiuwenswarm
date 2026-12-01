@@ -1220,10 +1220,10 @@ async def start_external_harness(
     The CLI's environment names the session (``JIUWENSWARM_SESSION_ID``) and
     its expert (``JIUWENSWARM_AGENT_TEMPLATE``), over ``env`` and the
     manifest's own ``env``. Claude Code hands its environment to its hook
-    commands and expands it in MCP headers. Each stdio MCP server of the
-    manifest starts through ``external_harness_mcp_env``, which gives it the
-    variables of its own ``env``, the session's names and a small base, in
-    place of the CLI's whole environment. Codex hands a stdio MCP server only
+    commands and expands it in MCP headers. On macOS and Linux, each stdio
+    MCP server of the manifest starts through ``external_harness_mcp_env``,
+    which gives it the variables of its own ``env``, the session's names and
+    a small base, in place of the CLI's whole environment. Codex hands a stdio MCP server only
     the variables of ``mcp_env_passthrough``, so both names are added to it.
     A plugin's stdio tool server or hook can thus tell which session calls it.
     """

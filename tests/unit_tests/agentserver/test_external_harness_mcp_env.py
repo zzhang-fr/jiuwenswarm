@@ -164,10 +164,17 @@ def test_the_confined_environment_keeps_the_base_the_locale_and_the_named_variab
 
     confined = mcp_env.confined_environment(environment, ["NOTES_TOKEN", "ABSENT"])
 
-    if sys.platform == "win32":
-        assert confined == {"PATH": "/bin", "NOTES_TOKEN": "notes-token", "LC_CTYPE": "C.UTF-8"}
-    else:
-        assert confined == {key: value for key, value in environment.items() if key != "API_KEY"}
+    assert confined == {key: value for key, value in environment.items() if key != "API_KEY"}
+
+
+def test_on_windows_the_stdio_mcp_servers_start_unwrapped(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Windows has no exec: the launcher would stay the CLI's child, and a stop of it would leave the server running.
+    server = McpServerConfig(name="notes", transport=McpTransport.STDIO, command=_PRINT_ENV_NAMES)
+    context = SimpleNamespace(mcp_servers=(server,))
+    monkeypatch.setattr(mcp_env.sys, "platform", "win32")
+
+    assert mcp_env.confine_stdio_mcp_servers(context, ["JIUWENSWARM_SESSION_ID"]) is context
+    assert mcp_env.main(["--", *_PRINT_ENV_NAMES]) == 2
 
 
 def test_the_launcher_imports_nothing_from_the_project_or_the_inherited_python_settings(tmp_path: Path) -> None:

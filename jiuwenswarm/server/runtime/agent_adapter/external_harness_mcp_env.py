@@ -20,14 +20,17 @@ puts neither the working folder nor the file's folder on its import path and
 loads no site-packages. The module imports only the standard library, so
 nothing of the project or of the inherited environment is imported before
 the environment is filtered, and the server starts as fast as it did before.
+
+The launcher replaces itself with the server (``exec``), so the CLI's child is
+the server and a stop of the CLI's child stops the server. Windows has no
+``exec``, so on Windows the servers are not wrapped and start as Claude Code
+starts them.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import os
-import shutil
-import subprocess
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -36,58 +39,35 @@ MODULE = "jiuwenswarm.server.runtime.agent_adapter.external_harness_mcp_env"
 _LAUNCHER = os.path.abspath(__file__)
 _KEEP = "--keep="
 
-if sys.platform == "win32":
-    _BASE = frozenset({
-        "APPDATA",
-        "COMSPEC",
-        "HOMEDRIVE",
-        "HOMEPATH",
-        "LOCALAPPDATA",
-        "PATH",
-        "PATHEXT",
-        "PROCESSOR_ARCHITECTURE",
-        "SYSTEMDRIVE",
-        "SYSTEMROOT",
-        "TEMP",
-        "TMP",
-        "USERNAME",
-        "USERPROFILE",
-    })
-else:
-    _BASE = frozenset({
-        "HOME",
-        "LANG",
-        "LANGUAGE",
-        "LOGNAME",
-        "PATH",
-        "SHELL",
-        "TERM",
-        "TMPDIR",
-        "USER",
-    })
-
-
-def _key(name: str) -> str:
-    # Windows names its variables without regard to case.
-    return name.upper() if sys.platform == "win32" else name
+_BASE = frozenset({
+    "HOME",
+    "LANG",
+    "LANGUAGE",
+    "LOGNAME",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "USER",
+})
 
 
 def confined_environment(environ: Mapping[str, str], keep: Iterable[str]) -> dict[str, str]:
     """Return the part of ``environ`` a confined stdio MCP server gets."""
-    names = {_key(name) for name in (*_BASE, *keep)}
-    return {
-        name: value
-        for name, value in environ.items()
-        if _key(name) in names or name.startswith("LC_")
-    }
+    names = {*_BASE, *keep}
+    return {name: value for name, value in environ.items() if name in names or name.startswith("LC_")}
 
 
 def confine_stdio_mcp_servers(context: Any, keep: Iterable[str]) -> Any:
     """Return ``context`` whose stdio MCP servers start through this module.
 
     Each server keeps the names of its own ``env`` and the names in ``keep``.
-    A context without a stdio server is returned as it is.
+    A context without a stdio server, and any context on Windows, is returned
+    as it is.
     """
+    if sys.platform == "win32":
+        # Without exec the launcher would stay the CLI's child, and a stop of it would leave the server running.
+        return context
     from openjiuwen.harness_protocol import McpTransport
 
     kept = tuple(keep)
@@ -138,11 +118,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         print(f"{MODULE}: {exc}", file=sys.stderr)
         return 2
-    env = confined_environment(os.environ, keep)
     if sys.platform == "win32":
-        # Windows has no exec; the child shares this process's standard streams.
-        executable = shutil.which(command[0], path=env.get("PATH")) or command[0]
-        return subprocess.call([executable, *command[1:]], env=env)
+        print(f"{MODULE}: Windows has no exec; start the server directly", file=sys.stderr)
+        return 2
+    env = confined_environment(os.environ, keep)
     try:
         os.execvpe(command[0], command, env)
     except OSError as exc:

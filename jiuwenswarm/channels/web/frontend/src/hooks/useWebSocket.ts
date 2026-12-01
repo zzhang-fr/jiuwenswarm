@@ -5168,10 +5168,13 @@ export function useWebSocket(options: UseWebSocketOptions): UseWebSocketReturn {
           // 如果是本地 sendMessage 触发的打断（如队列"发送"按钮立即发送），
           // 跳过自动排空——后端即将发送 processing_status=true 启动新任务，
           // 不应在此刻再发队列首条导致两条消息同时到达后端
-          const skipAutoDrain = localSendPendingRef.current.has(sessionId);
-          if (skipAutoDrain) {
-            localSendPendingRef.current.delete(sessionId);
-          }
+          // A plugin-consumed close gets here only for the send the chat still waits on
+          // (consumedCloseApplies above). The Gateway starts no turn for that send, so this
+          // close is the send's own end: the queue may drain once.
+          const consumedClose = payload.consumed === true;
+          const skipAutoDrain = !consumedClose && localSendPendingRef.current.has(sessionId);
+          localSendPendingRef.current.delete(sessionId);
+          if (consumedClose) localSendRequestIdsRef.current.delete(sessionId);
           // 批准计划那一轮刚结束（计划模式已退出）。现在补发执行消息：它以普通
           // 模式发送，因此会像用户手打的提问一样进对话，并开启全新一轮来执行计划。
           if (pendingPlanExecuteRef.current.has(sessionId)) {

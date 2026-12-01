@@ -1973,3 +1973,72 @@ async def test_worker_recovers_real_heartbeat_root_and_followup_questions(make_c
         assert not chain.coordinator.has_control_target(SESSION, "question-1")
     finally:
         await _finish(chain)
+
+
+def _on_closing_status(chain, react):
+    """Call ``react`` when a Heartbeat run's closing status is pushed."""
+    pushed = chain.server.send_push.side_effect
+
+    async def push(message):
+        payload = message["payload"]
+        if (
+            payload.get("event_type") == "chat.processing_status"
+            and payload.get("is_processing") is False
+        ):
+            await react(message)
+        return await pushed(message)
+
+    chain.server.send_push.side_effect = push
+
+
+@pytest.mark.parametrize("behavior", ["success", "fail", "block"])
+async def test_closing_status_comes_after_the_session_is_free(
+    make_chain, behavior
+):
+    # A client that starts the next run when it sees the closing status of a
+    # run must find the session free: the run's admission has ended and the
+    # store holds the finished run.
+    chain = await make_chain(
+        behavior=behavior, timeout=0.05 if behavior == "block" else 10
+    )
+    next_job = await chain.heartbeat.store.create_job(
+        name="next",
+        channel_id="web",
+        session_id=SESSION,
+        prompt="next step",
+        schedule=HeartbeatSchedule.from_dict(
+            {"type": "interval", "interval_seconds": 120}
+        ),
+        source="web_rpc",
+        enabled=False,
+        now=999.0,
+    )
+    seen = []
+
+    async def react(message):
+        if seen:
+            return
+        job = await chain.heartbeat.store.get_job(chain.job.id)
+        seen.append(
+            {
+                "busy": chain.heartbeat.execution.is_session_busy(SESSION),
+                "current_run_id": job.run_state.current_run_id,
+                "run_now": await chain.heartbeat.scheduler.trigger_run_now(
+                    next_job.id
+                ),
+            }
+        )
+
+    _on_closing_status(chain, react)
+    try:
+        await chain.heartbeat.scheduler._tick_once()
+        await _settle(chain)
+        assert len(seen) == 1
+        assert seen[0]["busy"] is False
+        assert seen[0]["current_run_id"] is None
+        assert seen[0]["run_now"]["accepted"] is True
+        async with asyncio.timeout(10):
+            while len(chain.agent.requests) < 2:
+                await asyncio.sleep(0.01)
+    finally:
+        await _finish(chain)

@@ -67,6 +67,9 @@ from e2a.gateway_normalize import (
 from jiuwenswarm.agents.harness.code.prompt.plan_approval import (
     PLAN_MODE_EXITED_EVENT_TYPE,
 )
+from jiuwenswarm.agents.harness.code.rails.heartbeat.execution import (
+    hold_closing_status,
+)
 from jiuwenswarm.agents.harness.code.rails.heartbeat.runtime import HeartbeatRailRuntime
 from jiuwenswarm.agents.harness.common.a4p.rpc import get_a4p_req_methods
 from jiuwenswarm.agents.harness.common.auto_harness import reset_harness_packages_state
@@ -5075,21 +5078,22 @@ class AgentWebSocketServer:
                 await runtime_stream.aclose()
             finally:
                 if not processing_finished:
-                    await self.send_push(
-                        {
-                            "request_id": request.request_id,
-                            "channel_id": channel_id,
+                    closing_status = {
+                        "request_id": request.request_id,
+                        "channel_id": channel_id,
+                        "session_id": request.session_id,
+                        "payload": {
+                            "event_type": "chat.processing_status",
                             "session_id": request.session_id,
-                            "payload": {
-                                "event_type": "chat.processing_status",
-                                "session_id": request.session_id,
-                                "is_processing": False,
-                                "is_complete": True,
-                            },
-                            "is_complete": False,
-                            "metadata": request.metadata,
-                        }
-                    )
+                            "is_processing": False,
+                            "is_complete": True,
+                        },
+                        "is_complete": False,
+                        "metadata": request.metadata,
+                    }
+                    # The execution service sends it once the session is free.
+                    if not hold_closing_status(closing_status):
+                        await self.send_push(closing_status)
 
     async def _push_session_message_status(
         self, record: SessionMessageRecord

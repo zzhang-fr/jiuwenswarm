@@ -13,9 +13,13 @@ starts the server with only
   gives a server Swarm starts itself (``mcp.client.stdio``), the locale and
   the temporary folder.
 
-Run as ``python -m`` with ``--keep=NAME`` options, ``--`` and the server's
-command. The module imports only the standard library, so the server starts
-as fast as it did before.
+The launcher is this file, run by its absolute path with Swarm's own Python
+in isolated mode without ``site`` (``-I -S``), with ``--keep=NAME`` options,
+``--`` and the server's command. Python then reads no ``PYTHON*`` variable,
+puts neither the working folder nor the file's folder on its import path and
+loads no site-packages. The module imports only the standard library, so
+nothing of the project or of the inherited environment is imported before
+the environment is filtered, and the server starts as fast as it did before.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 MODULE = "jiuwenswarm.server.runtime.agent_adapter.external_harness_mcp_env"
+_LAUNCHER = os.path.abspath(__file__)
 _KEEP = "--keep="
 
 if sys.platform == "win32":
@@ -103,9 +108,14 @@ def confine_stdio_mcp_servers(context: Any, keep: Iterable[str]) -> Any:
 
 
 def launcher_command(command: Sequence[str], keep: Iterable[str]) -> tuple[str, ...]:
-    """Return the command that starts ``command`` through this module."""
+    """Return the command that starts ``command`` through this module.
+
+    The module runs as a file, by its absolute path, in isolated mode without
+    ``site``, so its own start reads nothing of the project or of the
+    inherited Python settings.
+    """
     names = sorted(set(keep))
-    return (sys.executable, "-m", MODULE, *(f"{_KEEP}{name}" for name in names), "--", *command)
+    return (sys.executable, "-I", "-S", _LAUNCHER, *(f"{_KEEP}{name}" for name in names), "--", *command)
 
 
 def _parse(argv: Sequence[str]) -> tuple[list[str], list[str]]:

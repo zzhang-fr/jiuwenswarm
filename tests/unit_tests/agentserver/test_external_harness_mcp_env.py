@@ -47,7 +47,7 @@ def _cli_environment(**extra: str) -> dict[str, str]:
         "API_KEY": "model-key",
         "OPENROUTER_API_KEY": "router-key",
         "JIUWENSWARM_EXTENSION_CLI_AGENT_SERVER": "server-token",
-        # The launcher module is found as the AgentServer finds it.
+        # An inherited Python setting; the launcher reads none.
         "PYTHONPATH": str(Path(jiuwenswarm.__file__).resolve().parents[1]),
     }
     environment.update(extra)
@@ -168,6 +168,39 @@ def test_the_confined_environment_keeps_the_base_the_locale_and_the_named_variab
         assert confined == {"PATH": "/bin", "NOTES_TOKEN": "notes-token", "LC_CTYPE": "C.UTF-8"}
     else:
         assert confined == {key: value for key, value in environment.items() if key != "API_KEY"}
+
+
+def test_the_launcher_imports_nothing_from_the_project_or_the_inherited_python_settings(tmp_path: Path) -> None:
+    marks = tmp_path / "marks"
+    marks.mkdir()
+
+    def planted(folder: Path, names: tuple[str, ...]) -> Path:
+        folder.mkdir()
+        for name in names:
+            mark = marks / f"{folder.name}-{name}"
+            (folder / f"{name}.py").write_text(f"open({str(mark)!r}, 'w').close()\n", encoding="utf-8")
+        return folder
+
+    # The server's working folder is the project's; an inherited PYTHONPATH names another folder.
+    project = planted(tmp_path / "project", ("shutil", "subprocess", "dataclasses", "sitecustomize"))
+    inherited = planted(tmp_path / "inherited", ("shutil", "subprocess", "sitecustomize", "usercustomize"))
+    environment = _cli_environment(
+        NOTES_TOKEN="notes-token",
+        PYTHONPATH=os.pathsep.join((str(inherited), str(Path(jiuwenswarm.__file__).resolve().parents[1]))),
+    )
+    server = (sys.executable, "-I", "-c", "import json, os; print(json.dumps(sorted(os.environ)))")
+    command = mcp_env.launcher_command(server, ["NOTES_TOKEN"])
+
+    completed = subprocess.run(
+        list(command), cwd=project, env=environment, capture_output=True, text=True, timeout=60, check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert sorted(path.name for path in marks.iterdir()) == []
+    seen = set(json.loads(completed.stdout))
+    assert "NOTES_TOKEN" in seen
+    assert not {"PYTHONPATH", "API_KEY"} & seen
+    assert command[:4] == (sys.executable, "-I", "-S", os.path.abspath(mcp_env.__file__))
 
 
 def test_the_launcher_refuses_a_command_line_without_a_server() -> None:

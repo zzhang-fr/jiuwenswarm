@@ -16,6 +16,7 @@ from jiuwenswarm.agents.harness.common.prompt.prompt_builder import LocalSection
 from jiuwenswarm.agents.harness.common.rails.response_prompt_rail import ResponsePromptRail
 from jiuwenswarm.common.context_keys import (
     JIUWENSWARM_CHANNEL_CONTEXT_KEY,
+    JIUWENSWARM_REQUEST_ID_CONTEXT_KEY,
     JIUWENSWARM_SKIP_A2UI_CONTEXT_KEY,
 )
 from jiuwenswarm.common.schema.agent import AgentRequest
@@ -142,6 +143,7 @@ def test_request_context_preserves_existing_run_metadata(monkeypatch):
         "existing": "kept",
         "skills": [],
         JIUWENSWARM_CHANNEL_CONTEXT_KEY: "web",
+        JIUWENSWARM_REQUEST_ID_CONTEXT_KEY: "req-heartbeat",
         JIUWENSWARM_SKIP_A2UI_CONTEXT_KEY: True,
     }
     assert original_run["context"]["extra"] == {"existing": "kept"}
@@ -169,6 +171,7 @@ def test_cron_context_keeps_channel_and_cron_payload(monkeypatch):
         "cron": cron,
         "skills": [],
         JIUWENSWARM_CHANNEL_CONTEXT_KEY: "feishu",
+        JIUWENSWARM_REQUEST_ID_CONTEXT_KEY: "req-cron",
     }
 
 
@@ -187,4 +190,55 @@ def test_missing_request_channel_remains_fail_closed(monkeypatch):
     assert (
         inputs["run"]["context"]["extra"][JIUWENSWARM_CHANNEL_CONTEXT_KEY]
         == ""
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["agent", "code.normal", "code.plan", "code.team"],
+)
+def test_invocation_names_the_request_that_started_it(monkeypatch, mode):
+    """A rail sees the id of the request its invocation serves."""
+    inputs = _build_inputs(
+        monkeypatch,
+        AgentRequest(
+            request_id=f"frame-{mode}",
+            channel_id="web",
+            session_id="opaque-session-id",
+            params={"query": "hello", "mode": mode},
+        ),
+    )
+
+    normalized = DeepAgent._normalize_inputs(None, inputs)
+
+    assert normalized.run_context is not None
+    assert (
+        normalized.run_context.extra[JIUWENSWARM_REQUEST_ID_CONTEXT_KEY]
+        == f"frame-{mode}"
+    )
+
+
+def test_client_cannot_name_another_request(monkeypatch):
+    """The request id comes from the request, never from the client's run."""
+    inputs = _build_inputs(
+        monkeypatch,
+        AgentRequest(
+            request_id="frame-1",
+            channel_id="web",
+            session_id="opaque-session-id",
+            params={
+                "query": "hello",
+                "mode": "code.normal",
+                "run": {
+                    "context": {
+                        "extra": {JIUWENSWARM_REQUEST_ID_CONTEXT_KEY: "frame-0"}
+                    }
+                },
+            },
+        ),
+    )
+
+    assert (
+        inputs["run"]["context"]["extra"][JIUWENSWARM_REQUEST_ID_CONTEXT_KEY]
+        == "frame-1"
     )

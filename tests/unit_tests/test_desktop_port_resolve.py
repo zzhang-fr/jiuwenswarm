@@ -302,3 +302,27 @@ def test_cleanup_stale_update_artifacts_preserves_completed_installers(
     assert all((updates_dir / name).exists() for name in completed_names)
     assert all(not (updates_dir / name).exists() for name in transient_names)
     assert keep.exists()
+
+
+def test_build_child_env_gives_the_gateway_the_window_origin_and_token_digest(desktop_app, monkeypatch, tmp_path):
+    import hashlib
+
+    monkeypatch.setenv("JIUWENSWARM_GATEWAY_CONFIG_DIR", str(tmp_path))
+    # Values left in the launcher's own environment reach no child.
+    monkeypatch.setenv("JIUWENSWARM_DESKTOP_OWNER_ORIGIN", "http://127.0.0.1:3000")
+    monkeypatch.setenv("JIUWENSWARM_DESKTOP_TOKEN_SHA256", "0" * 64)
+    ports = calculate_instance_ports(1)
+    token = "launch-token"
+
+    gateway = desktop_app._build_child_env("gateway", ports, desktop_token=token)
+    assert gateway["JIUWENSWARM_DESKTOP_OWNER_ORIGIN"] == f"http://127.0.0.1:{ports['frontend']}"
+    assert gateway["JIUWENSWARM_DESKTOP_TOKEN_SHA256"] == hashlib.sha256(token.encode()).hexdigest()
+    assert token not in gateway.values()
+    for name in ("web", "agent", "app"):
+        env = desktop_app._build_child_env(name, ports, desktop_token=token)
+        assert "JIUWENSWARM_DESKTOP_OWNER_ORIGIN" not in env
+        assert "JIUWENSWARM_DESKTOP_TOKEN_SHA256" not in env
+    # Without a desktop token (no window cookie), the Gateway gets neither.
+    untokened = desktop_app._build_child_env("gateway", ports)
+    assert "JIUWENSWARM_DESKTOP_OWNER_ORIGIN" not in untokened
+    assert "JIUWENSWARM_DESKTOP_TOKEN_SHA256" not in untokened
